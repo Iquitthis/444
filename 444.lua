@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.4"
+local VERSION = "0.3.1"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -50,6 +50,12 @@ local CONSEC_AIM = 0
 local CONSEC_LEAVE = 6
 local CONSEC_MAX = 6
 local CONSEC_LEAD = 0.15
+
+-- Auto Block: how long block is held for a dash, the animations of a side dash, and the markers of a dash.
+local DASH_HOLD = 0.35
+local DASH_IDS = { "10480793962", "10480796021" }
+local DASH_MARKERS = { dodgevelocity = true, InDash = true, SideDash = true }
+local M1_MARKER = "M1ing"
 
 -- The three backgrounds, greyscale, embedded so the script needs no download.
 local IMAGES = {
@@ -86,16 +92,21 @@ local DEFAULTS = {
 	consecZone = false,
 	sideM1 = false,
 	keySideM1 = "None",
+	closeMode = true,
 	closeRange = 12,
 	closeDelay = 0,
+	farMode = true,
 	farRange = 30,
 	farDelay = 0,
 	autoBlock = false,
 	keyAutoBlock = "None",
 	autoM1 = true,
-	blockRange = 12,
+	blockRange = 9,
 	chaseRange = 15,
-	blockHold = 250,
+	blockHold = 125,
+	dashPredict = false,
+	dashRange = 28,
+	dashDelay = 120,
 	timingLog = false,
 	background = 2,
 	whitelistFriends = false,
@@ -115,6 +126,8 @@ local RANGES = {
 	blockRange = { 5, 20 },
 	chaseRange = { 9, 30 },
 	blockHold = { 100, 500 },
+	dashRange = { 10, 40 },
+	dashDelay = { 0, 300 },
 	background = { 1, #IMAGES },
 }
 
@@ -392,6 +405,7 @@ end
 local Shove = { list = {}, traces = {} }
 local Consec = { list = {} }
 local SideDash = { pending = {}, traces = {} }
+local AutoBlock = { token = 0, holding = false, releaseAt = 0 }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -545,6 +559,7 @@ function Enemies.listen(record, source)
 		Script444.guard("animation", Shove.onTrack, record, track)
 		Script444.guard("animation", Consec.onTrack, record, track)
 		Script444.guard("animation", SideDash.onTrack, record, track)
+		Script444.guard("animation", AutoBlock.onTrack, record, track)
 	end)
 	table.insert(record.connections, record.listener)
 end
@@ -593,6 +608,8 @@ function Enemies.setup(model, record)
 			Script444.guard("marker", SideDash.onMarker, record, instance)
 		elseif instance.Name == CONSEC_MARKER then
 			Script444.guard("marker", Consec.see, record, nil, instance, "marker")
+		elseif instance.Name == M1_MARKER or DASH_MARKERS[instance.Name] then
+			Script444.guard("marker", AutoBlock.onMarker, record, instance)
 		end
 	end))
 
@@ -1212,6 +1229,264 @@ function Consec.reset()
 	end
 end
 
+-- Auto Block, taken from the hub's Auto Block. An enemy's M1 (the M1ing marker) inside the block range, or coming at us
+-- inside the chase range, is answered with block for the hold time and, with M1 after block on, an M1 the moment block
+-- comes down. Dash predict adds the dash: a dash marker, or a side dash animation on an M1, inside the dash range
+-- is answered with block for DASH_HOLD, and an M1 that comes with a dash is answered from anywhere in that range.
+
+---Whether an enemy is coming at us: moving our way, or at least facing us.
+---@param root BasePart
+---@return boolean
+local function approaching(root)
+	local character = localPlayer.Character
+	local mine = character and character:FindFirstChild("HumanoidRootPart")
+	if not mine then
+		return false
+	end
+
+	local toMe = mine.Position - root.Position
+	if toMe.Magnitude < 0.01 then
+		return true
+	end
+
+	toMe = toMe.Unit
+	local velocity = root.AssemblyLinearVelocity
+	if velocity.Magnitude >= 0.5 and velocity.Unit:Dot(toMe) > 0.1 then
+		return true
+	end
+
+	return root.CFrame.LookVector:Dot(toMe) > 0.15
+end
+
+---Whether an enemy is playing a side dash animation right now.
+---@param record table
+---@return boolean
+local function dashing(record)
+	local ok, tracks = pcall(record.source.GetPlayingAnimationTracks, record.source)
+	if not ok then
+		return false
+	end
+
+	for _, track in ipairs(tracks) do
+		local id = track.Animation and track.Animation.AnimationId
+		if id then
+			for _, dash in ipairs(DASH_IDS) do
+				if string.find(id, dash, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+---Whether an animation track is a side dash.
+---@param track AnimationTrack
+---@return boolean
+local function dashTrack(track)
+	local id = track.Animation and track.Animation.AnimationId
+	if not id then
+		return false
+	end
+
+	for _, dash in ipairs(DASH_IDS) do
+		if string.find(id, dash, 1, true) then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Whether Consecutive Block has block up, so it is not let go of from under it.
+---@return boolean
+local function consecHolding()
+	for _, entry in ipairs(Consec.list) do
+		if entry.holding and not entry.finished then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Let go of block and throw the M1 that waited for it. A hold that a later one replaced does nothing.
+---@param token number
+function AutoBlock.release(token)
+	if token ~= AutoBlock.token or not AutoBlock.holding then
+		return
+	end
+
+	AutoBlock.holding = false
+	if not userInputService:IsKeyDown(BLOCK_KEY) and not consecHolding() then
+		send(RELEASE)
+	end
+
+	local target = AutoBlock.target
+	AutoBlock.target = nil
+	if target and target.alive and target.root.Parent and canM1(target) then
+		sendM1(M1_HOLD)
+	end
+end
+
+---Put block up for this long. A hold already running for longer is left alone.
+---@param seconds number
+---@param target table? The enemy to M1 once block is down.
+---@param force boolean? Replace a hold that would run longer: the M1 is timed to a hit, so block comes down for it.
+function AutoBlock.hold(seconds, target, force)
+	local character = localPlayer.Character
+	if not character or character:FindFirstChild("Counter") then
+		return
+	end
+
+	local releaseAt = os.clock() + seconds
+	if target then
+		AutoBlock.target = target
+	end
+
+	if AutoBlock.holding and releaseAt <= AutoBlock.releaseAt and not force then
+		return
+	end
+
+	AutoBlock.token += 1
+	AutoBlock.releaseAt = releaseAt
+	if not AutoBlock.holding then
+		AutoBlock.holding = true
+		send(PRESS)
+	end
+
+	task.delay(seconds, AutoBlock.release, AutoBlock.token)
+end
+
+---A side dash was seen: block goes up now, before the dash has crossed the gap, and stays up for the M1 that follows.
+---@param record table
+---@param via string
+---@param key any
+---@param age number
+local function dashSeen(record, via, key, age)
+	record.dashDone = record.dashDone or setmetatable({}, { __mode = "k" })
+	if record.dashDone[key] then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	local distance = (myPos - record.root.Position).Magnitude
+	if distance > Settings.dashRange or not answerable(record) then
+		return
+	end
+
+	record.dashDone[key] = true
+	record.dashAt = os.clock() - age
+	AutoBlock.hold(DASH_HOLD)
+	if Settings.timingLog then
+		Log.add(string.format("%s  autoblock/dash %s  d%.1f | block up +%.0fms after the dash began", os.date("%H:%M:%S"), via, distance, age * 1000))
+	end
+end
+
+---An enemy played an animation: a side dash puts block up at once.
+---@param record table
+---@param track AnimationTrack
+function AutoBlock.onTrack(record, track)
+	if not Settings.autoBlock or not Settings.dashPredict or not record.ready or not record.alive then
+		return
+	end
+
+	if track.IsPlaying and dashTrack(track) then
+		dashSeen(record, "animation", track, track.TimePosition)
+	end
+end
+
+---One frame: a dash no event announced is found by reading the animations of the enemies in reach.
+---@param now number
+---@param myPos Vector3?
+function AutoBlock.step(now, myPos)
+	if not myPos or not Settings.autoBlock or not Settings.dashPredict then
+		return
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude <= Settings.dashRange then
+			local ok, tracks = pcall(record.source.GetPlayingAnimationTracks, record.source)
+			if ok then
+				for _, track in ipairs(tracks) do
+					if track.IsPlaying and dashTrack(track) then
+						dashSeen(record, "scan", track, track.TimePosition)
+					end
+				end
+			end
+		end
+	end
+end
+
+---A marker came into an enemy's character: an M1, or a dash.
+---@param record table
+---@param marker Instance
+function AutoBlock.onMarker(record, marker)
+	if not Settings.autoBlock or not record.ready or not record.alive then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	local name = marker.Name
+	local isM1 = name == M1_MARKER
+	local distance = (myPos - record.root.Position).Magnitude
+	local predict = Settings.dashPredict and distance <= Settings.dashRange
+	if not (isM1 or predict) then
+		return
+	end
+
+	local reach = distance <= Settings.blockRange
+	local chasing = distance <= Settings.chaseRange and approaching(record.root)
+	local recent = record.dashAt ~= nil and os.clock() - record.dashAt < DASH_HOLD + 0.5
+	local dash = predict and (DASH_MARKERS[name] or recent or dashing(record)) or false
+	if not (dash or (isM1 and (reach or chasing))) or not answerable(record) then
+		return
+	end
+
+	if not isM1 then
+		dashSeen(record, "marker", marker, 0)
+		return
+	end
+
+	-- A dash that ends in an M1: block is up already, and comes down so our M1 lands as the enemy's hits it.
+	local timed = dash and record.dashAt and os.clock() - record.dashAt < DASH_HOLD + 0.5
+	local answer = timed and Settings.dashDelay / 1000 or Settings.blockHold / 1000
+	local m1 = dash or (Settings.autoM1 and (reach or chasing))
+	AutoBlock.hold(answer, m1 and record or nil, timed)
+	if Settings.timingLog then
+		Log.add(string.format(
+			"%s  autoblock/%s  d%.1f | block %.0fms | %s%s",
+			os.date("%H:%M:%S"),
+			name,
+			distance,
+			answer * 1000,
+			m1 and "M1 after" or "no M1",
+			dash and (timed and " | dash M1 timed" or " | dash predicted") or ""
+		))
+	end
+end
+
+---Let go of everything.
+function AutoBlock.reset()
+	AutoBlock.token += 1
+	AutoBlock.target = nil
+	if AutoBlock.holding then
+		AutoBlock.holding = false
+		if not userInputService:IsKeyDown(BLOCK_KEY) and not consecHolding() then
+			send(RELEASE)
+		end
+	end
+end
+
 -- Side Dash M1, ported from Sil comp and kept in one piece so it can be taken out again: delete this section, the
 -- SideDash line beside Consec near the top, and its calls in Enemies.listen, Enemies.setup, step, the character
 -- removal and detach. A side dash is answered with an M1 the moment its animation is seen, from the close or the far
@@ -1289,11 +1564,11 @@ end
 ---@param distance number
 ---@return number?, string?
 local function pickZone(distance)
-	if distance <= Settings.closeRange then
+	if Settings.closeMode and distance <= Settings.closeRange then
 		return Settings.closeDelay / 1000, "close"
 	end
 
-	if distance <= Settings.farRange then
+	if Settings.farMode and distance <= Settings.farRange then
 		return Settings.farDelay / 1000, "far"
 	end
 
@@ -1577,7 +1852,7 @@ function SideDash.step(now, myPos)
 	Enemies.sync(now)
 	stepPending(now)
 
-	local reach = SIDE_REACH_SLACK + math.max(Settings.closeRange, Settings.farRange)
+	local reach = SIDE_REACH_SLACK + math.max(Settings.closeMode and Settings.closeRange or 0, Settings.farMode and Settings.farRange or 0)
 	for _, record in pairs(Enemies.byModel) do
 		if record.ready and record.alive and record.root.Parent and record.humanoid.Health > 0 then
 			sideState(record)
@@ -2355,8 +2630,10 @@ function Gui.build()
 
 	local side = Gui.card(combat, "Side Dash M1", 1)
 	Gui.toggle(side, "Side Dash M1", "sideM1", "keySideM1")
+	Gui.toggle(side, "Close mode", "closeMode")
 	Gui.slider(side, "Close range", "closeRange", 1, studs)
 	Gui.slider(side, "Close delay", "closeDelay", 10, milliseconds)
+	Gui.toggle(side, "Far mode", "farMode")
 	Gui.slider(side, "Far range", "farRange", 1, studs)
 	Gui.slider(side, "Far delay", "farDelay", 10, milliseconds)
 
@@ -2374,6 +2651,9 @@ function Gui.build()
 	Gui.slider(block, "Block range", "blockRange", 1, studs)
 	Gui.slider(block, "Chase range", "chaseRange", 1, studs)
 	Gui.slider(block, "Hold", "blockHold", 10, milliseconds)
+	Gui.toggle(block, "Dash predict", "dashPredict")
+	Gui.slider(block, "Dash range", "dashRange", 1, studs)
+	Gui.slider(block, "Dash M1 delay", "dashDelay", 10, milliseconds)
 
 	-- Timings: the log, with Copy and Clear.
 	local timings = Gui.addTab("Timings")
@@ -2653,6 +2933,7 @@ function Script444.detach()
 	Shove.reset()
 	Consec.reset()
 	SideDash.reset()
+	AutoBlock.reset()
 	Zone.destroy()
 	Config.save()
 	Config.closed = true
@@ -2687,6 +2968,7 @@ local function initialize()
 		Script444.guard("shove", Shove.step, os.clock(), getSelf())
 		Script444.guard("consec", Consec.step, os.clock(), getSelf())
 		Script444.guard("side dash", SideDash.step, os.clock(), getSelf())
+		Script444.guard("auto block", AutoBlock.step, os.clock(), getSelf())
 	end
 
 	connect(runService.PreSimulation, step)
@@ -2698,6 +2980,7 @@ local function initialize()
 		Shove.reset()
 		Consec.reset()
 		SideDash.reset()
+		AutoBlock.reset()
 	end)
 	Enemies.start()
 	Whitelist.start()
