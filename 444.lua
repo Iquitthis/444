@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.4.2"
+local VERSION = "0.4.3"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -126,6 +126,7 @@ local DEFAULTS = {
 	keyHookFire = "C",
 	hookDashRange = 35,
 	hookDashDelay = 110,
+	hookDashTime = 150,
 	indicator = false,
 	moveIndicator = false,
 	cdConsec = 16,
@@ -155,6 +156,7 @@ local RANGES = {
 	dashDelay = { 0, 300 },
 	hookDashRange = { 10, 60 },
 	hookDashDelay = { 0, 400 },
+	hookDashTime = { 50, 400 },
 	cdConsec = { 1, 30 },
 	cdShove = { 1, 30 },
 	cdPunch = { 1, 30 },
@@ -438,7 +440,7 @@ local Consec = { list = {} }
 local SideDash = { pending = {}, traces = {} }
 local AutoBlock = { token = 0, holding = false, releaseAt = 0 }
 local MoveIndicator = {}
-local HookDash = { target = nil, light = nil, nextAt = 0, run = 0, faceRoot = nil, faceUntil = 0, wasRotating = true }
+local HookDash = { mover = nil, target = nil, light = nil, nextAt = 0, run = 0, faceRoot = nil, faceUntil = 0, wasRotating = true }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -2068,13 +2070,16 @@ function Zone.destroy()
 	end
 end
 
--- Hook Dash: a side dash and an M1 at a chosen enemy. Nothing moves the character; the game's own side dash does.
--- Select an enemy (the key, or a tap), then press the dash key: we turn to face it, side dash around it, and M1 it.
+-- Hook Dash, from the hub's: a side dash and an M1 at a chosen enemy, with the character carried to the enemy's side.
+-- Select an enemy (the key, or a tap), then press the dash key: we turn to face it, press the game's side dash, push
+-- the character toward the enemy's flank for the dash time, and M1 it.
 
--- Seconds before another hook dash, how far from the enemy's centre the dash aims to end up, and how long we keep
--- facing the enemy after the M1.
+-- Seconds before another hook dash, how far to the side of the enemy the dash aims, how many seconds ahead of its
+-- movement it aims, how far past the flank it reaches, and how long we keep facing the enemy after the M1.
 local HOOK_COOLDOWN = 1
 local HOOK_FLANK = 2
+local HOOK_PREDICT = 0.3
+local HOOK_REACH = 6.5
 local HOOK_FACE_AFTER = 0.3
 local SIDE_DASH_LEFT = { Dash = Enum.KeyCode.A, Key = Enum.KeyCode.Q, Goal = "KeyPress" }
 local SIDE_DASH_RIGHT = { Dash = Enum.KeyCode.D, Key = Enum.KeyCode.Q, Goal = "KeyPress" }
@@ -2134,6 +2139,7 @@ end
 ---Forget the target and everything waiting on it.
 function HookDash.clear()
 	HookDash.run += 1
+	HookDash.moveStop()
 	HookDash.target = nil
 	if HookDash.light then
 		HookDash.light:Destroy()
@@ -2144,7 +2150,99 @@ end
 ---Drop what is waiting without losing the target: a respawn or a detach.
 function HookDash.cancel()
 	HookDash.run += 1
+	HookDash.moveStop()
 	HookDash.faceStop()
+end
+
+---Where the dash aims: the enemy's side, ahead of where it is going, and a little past it, at our own height.
+---Which side is the one nearer the enemy's right or left.
+---@param record table
+---@param root BasePart
+---@return Vector3? destination, boolean? rightNearer, Vector3? toward
+function HookDash.destination(record, root)
+	local targetRoot = record.root
+	local position = targetRoot.Position
+	local toward = position - root.Position
+	local flat = Vector3.new(toward.X, 0, toward.Z)
+	if flat.Magnitude < 0.01 then
+		return nil
+	end
+
+	local unit = flat.Unit
+	local left = Vector3.new(unit.Z, 0, -unit.X)
+	local right = Vector3.new(-unit.Z, 0, unit.X)
+	local side = targetRoot.CFrame.RightVector * HOOK_FLANK
+	local rightNearer = (position + side - root.Position).Magnitude < (position - side - root.Position).Magnitude
+
+	local flank = position + (rightNearer and left or right) * HOOK_FLANK
+	local ahead = flank - root.Position
+	local reach = ahead.Magnitude > 0 and ahead.Unit * HOOK_REACH or Vector3.zero
+	local point = flank + targetRoot.AssemblyLinearVelocity * HOOK_PREDICT + reach
+	return Vector3.new(point.X, root.Position.Y, point.Z), rightNearer, toward
+end
+
+---Let go of the push: it ends with its time, the target, a respawn or a detach.
+function HookDash.moveStop()
+	local mover = HookDash.mover
+	HookDash.mover = nil
+	if not mover then
+		return
+	end
+
+	mover.velocity.VectorVelocity = Vector3.zero
+	mover.velocity:Destroy()
+	mover.attachment:Destroy()
+end
+
+---Push the character toward the destination for this long.
+---@param record table
+---@param root BasePart
+---@param destination Vector3
+---@param seconds number
+---@param now number
+function HookDash.moveStart(record, root, destination, seconds, now)
+	HookDash.moveStop()
+
+	local attachment = Instance.new("Attachment")
+	attachment.Parent = root
+
+	local velocity = Instance.new("LinearVelocity")
+	velocity.Attachment0 = attachment
+	velocity.MaxForce = math.huge
+	velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.VectorVelocity = Vector3.zero
+	velocity.Parent = root
+
+	-- Fast enough to arrive in the dash time, and never faster than a dash can be.
+	local speed = math.clamp((destination - root.Position).Magnitude / seconds, 20, 300)
+	HookDash.mover = { record = record, attachment = attachment, velocity = velocity, speed = speed, untilAt = now + seconds }
+end
+
+---One frame of the push, aimed again at where the enemy is now.
+---@param now number
+function HookDash.moveStep(now)
+	local mover = HookDash.mover
+	if not mover then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local record = mover.record
+	if now >= mover.untilAt or not root or not mover.velocity.Parent or not record.alive or not record.root.Parent then
+		HookDash.moveStop()
+		return
+	end
+
+	local destination = HookDash.destination(record, root)
+	local delta = destination and destination - root.Position
+	if not delta or delta.Magnitude < 1 then
+		HookDash.moveStop()
+		return
+	end
+
+	mover.velocity.VectorVelocity = delta.Unit * mover.speed
 end
 
 ---Choose an enemy to dash at.
@@ -2258,22 +2356,26 @@ function HookDash.perform()
 		return
 	end
 
-	-- Facing the enemy, a dash to the left or right goes around it. It goes toward the nearer side of the enemy.
-	local flat = Vector3.new(offset.X, 0, offset.Z)
-	local forward = flat.Magnitude > 0.01 and flat.Unit or root.CFrame.LookVector
-	local right = forward:Cross(Vector3.yAxis)
-	local side = record.root.CFrame.RightVector * HOOK_FLANK
-	local first, second = record.root.Position + side, record.root.Position - side
-	local flank = (first - root.Position).Magnitude <= (second - root.Position).Magnitude and first or second
-	local dash = (flank - root.Position):Dot(right) >= 0 and SIDE_DASH_RIGHT or SIDE_DASH_LEFT
+	-- The side the dash goes to is the one nearer the enemy's right or left, and which of A and D gets there depends
+	-- on which way the enemy faces us.
+	local destination, rightNearer, toward = HookDash.destination(record, root)
+	if not destination then
+		return
+	end
+
+	local facesAway = record.root.CFrame.LookVector:Dot(toward.Unit) < 0
+	local dash = (rightNearer == facesAway) and SIDE_DASH_LEFT or SIDE_DASH_RIGHT
 
 	local delay = Settings.hookDashDelay / 1000
-	HookDash.faceStart(record.root, delay + HOOK_FACE_AFTER, now)
+	local seconds = Settings.hookDashTime / 1000
+	HookDash.faceStart(record.root, math.max(delay, seconds) + HOOK_FACE_AFTER, now)
 	HookDash.faceStep(now)
 	if not send(dash) then
 		return
 	end
 
+	HookDash.moveStart(record, root, destination, seconds, now)
+	HookDash.moveStep(now)
 	HookDash.nextAt = now + HOOK_COOLDOWN
 	HookDash.run += 1
 	local run = HookDash.run
@@ -2304,6 +2406,7 @@ function HookDash.step(now)
 		HookDash.clear()
 	end
 
+	HookDash.moveStep(now)
 	HookDash.faceStep(now)
 end
 
@@ -3027,6 +3130,7 @@ function Gui.build()
 	Gui.keyRow(hook, "Dash key", "keyHookFire")
 	Gui.slider(hook, "Range", "hookDashRange", 1, studs)
 	Gui.slider(hook, "M1 delay", "hookDashDelay", 10, milliseconds)
+	Gui.slider(hook, "Dash time", "hookDashTime", 10, milliseconds)
 	Gui.buttons(hook, {
 		{ "Select / clear", function()
 			if Settings.hookDash then
