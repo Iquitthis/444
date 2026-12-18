@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.2"
+local VERSION = "0.2.3"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -581,12 +581,10 @@ function Shove.onTrack(record, track)
 		return
 	end
 
-	local item = { record = record, track = track, seenAt = now, via = "animation" }
-	table.insert(Shove.list, item)
+	local item = { record = record, track = track, seenAt = now, via = "animation", dueAt = now + Settings.shoveDelay / 1000 }
 	local myPos = getSelf()
-	if myPos and shoveReady(record, myPos) then
-		item.dueAt = now + Settings.shoveDelay / 1000
-	end
+	item.seenDistance = myPos and (record.root.Position - myPos).Magnitude or 0
+	table.insert(Shove.list, item)
 end
 
 ---A shove marker is in the enemy: it appeared just now, or it is found there by the scan. It is followed for as long
@@ -610,15 +608,14 @@ function Shove.onMarker(record, marker)
 		end
 	end
 
-	local item = { record = record, marker = marker, seenAt = now, via = "marker" }
-	table.insert(Shove.list, item)
+	local item = { record = record, marker = marker, seenAt = now, via = "marker", dueAt = now + Settings.shoveDelay / 1000 }
 	local myPos = getSelf()
-	if myPos and shoveReady(record, myPos) then
-		item.dueAt = now + Settings.shoveDelay / 1000
-	end
+	item.seenDistance = myPos and (record.root.Position - myPos).Magnitude or 0
+	table.insert(Shove.list, item)
 end
 
----Write what became of a shove M1.
+---Write what became of a shove M1: where the enemy was when the shove was seen and when we answered, when it first
+---counted as ready (in range, aimed at us), when the M1 went out, and whether the shove was cut off.
 ---@param trace table
 ---@param result string
 local function finishTrace(trace, result)
@@ -627,18 +624,19 @@ local function finishTrace(trace, result)
 	end)
 
 	Log.add(string.format(
-		"%s  shove/%s  d%.1f  wait %.0fms | send %.0fms | %s | ping %.0fms",
+		"%s  shove/%s  d%.1f>d%.1f | ready +%.0fms | sent +%.0fms | %s | ping %.0fms",
 		os.date("%H:%M:%S"),
 		trace.via,
+		trace.seenDistance,
 		trace.distance,
-		(trace.dueAt - trace.seenAt) * 1000,
-		(trace.sentAt - trace.dueAt) * 1000,
+		(trace.readyAt - trace.seenAt) * 1000,
+		(trace.sentAt - trace.seenAt) * 1000,
 		result,
 		ok and type(ping) == "number" and ping or 0
 	))
 end
 
----Follow the shoves we answered: did the enemy's shove stop early (cut off), or did a hit land?
+---Follow the shoves we answered until their animation ends: was the enemy's shove cut off, and did a hit land?
 ---@param now number
 local function stepTraces(now)
 	for index = #Shove.traces, 1, -1 do
@@ -648,22 +646,24 @@ local function stepTraces(now)
 			trace.lastPosition = track.TimePosition
 		end
 
-		local result
 		if record.alive and record.humanoid.Health < trace.health then
-			result = "hit"
-		elseif track and not track.IsPlaying then
-			if trace.lastPosition and trace.lastPosition < track.Length - 0.06 then
-				result = string.format("cut at %.0f of %.0fms", trace.lastPosition * 1000, track.Length * 1000)
-			else
-				result = "full length, not cut"
-			end
-		elseif now - trace.sentAt > 1 then
-			result = "no result"
+			trace.hit = true
+			trace.health = record.humanoid.Health
 		end
 
-		if result then
+		local ended = (track and not track.IsPlaying) or now - trace.sentAt > 1
+		if ended then
+			local cut
+			if not track then
+				cut = "shove unknown"
+			elseif trace.lastPosition and trace.lastPosition < track.Length - 0.06 then
+				cut = string.format("cut at %.0f of %.0fms", trace.lastPosition * 1000, track.Length * 1000)
+			else
+				cut = "not cut"
+			end
+
 			table.remove(Shove.traces, index)
-			finishTrace(trace, result)
+			finishTrace(trace, (trace.hit and "hit, " or "no hit, ") .. cut)
 		end
 	end
 end
@@ -723,12 +723,14 @@ function Shove.step(now, myPos)
 		if gone then
 			table.remove(Shove.list, index)
 		else
-			-- Ready as soon as it is close enough and aimed our way: the delay starts then, not at the animation.
-			if not item.dueAt and shoveReady(record, myPos) then
-				item.dueAt = now + Settings.shoveDelay / 1000
+			-- The delay counts from the moment the shove is seen, so a shove that only comes into range later is answered
+			-- as soon as it does, with nothing added on top.
+			local ready = shoveReady(record, myPos)
+			if ready and not item.readyAt then
+				item.readyAt = now
 			end
 
-			if item.dueAt and now >= item.dueAt and shoveReady(record, myPos) and canM1(record) then
+			if ready and now >= item.dueAt and canM1(record) then
 				if sendM1(M1_HOLD) then
 					record.shoveAt = now
 					if track then
@@ -746,7 +748,8 @@ function Shove.step(now, myPos)
 							track = track,
 							via = item.via,
 							seenAt = item.seenAt,
-							dueAt = item.dueAt,
+							readyAt = item.readyAt or now,
+							seenDistance = item.seenDistance,
 							sentAt = os.clock(),
 							distance = (record.root.Position - myPos).Magnitude,
 							health = record.humanoid.Health,
