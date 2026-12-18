@@ -41,6 +41,14 @@ local SHOVE_COOLDOWN = 0.6
 local SHOVE_LIFE = 1.5
 local SHOVE_SYNC = 1
 
+-- Consecutive Block: the animation and the marker of a set of consecutive punches, how much the enemy must face us, how
+-- far past the zone it may go before block is let go of, and the longest a block is held.
+local CONSEC_ID = 10466974800
+local CONSEC_MARKER = "Consecutive Punches"
+local CONSEC_AIM = 0
+local CONSEC_LEAVE = 6
+local CONSEC_MAX = 6
+
 -- The three backgrounds, greyscale, embedded so the script needs no download.
 local IMAGES = {
 	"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",
@@ -66,12 +74,14 @@ local COLORS = {
 local DEFAULTS = {
 	shoveM1 = false,
 	keyShoveM1 = "None",
-	shoveDelay = 100,
+	shoveDelay = 0,
 	shoveRange = 8,
 	shoveZone = false,
 	consecBlock = false,
 	keyConsecBlock = "None",
 	consecChance = 100,
+	consecRange = 6,
+	consecZone = false,
 	sideM1 = false,
 	keySideM1 = "None",
 	closeRange = 12,
@@ -90,9 +100,10 @@ local DEFAULTS = {
 }
 
 local RANGES = {
-	shoveDelay = { 50, 400 },
+	shoveDelay = { 0, 100 },
 	shoveRange = { 0, 12 },
 	consecChance = { 0, 100 },
+	consecRange = { 0, 12 },
 	closeRange = { 3, 40 },
 	closeDelay = { 0, 300 },
 	farRange = { 10, 60 },
@@ -372,6 +383,7 @@ end
 
 -- Shove M1 keeps its state here, so the enemy listeners below can reach it.
 local Shove = { list = {}, traces = {} }
+local Consec = { list = {} }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -388,6 +400,7 @@ function Enemies.listen(record, source)
 	record.source = source
 	record.listener = source.AnimationPlayed:Connect(function(track)
 		Script444.guard("animation", Shove.onTrack, record, track)
+		Script444.guard("animation", Consec.onTrack, record, track)
 	end)
 	table.insert(record.connections, record.listener)
 end
@@ -432,6 +445,8 @@ function Enemies.setup(model, record)
 	table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
 		if instance.Name == "Shove" then
 			Script444.guard("marker", Shove.onMarker, record, instance)
+		elseif instance.Name == CONSEC_MARKER then
+			Script444.guard("marker", Consec.see, record, nil, instance, "marker")
 		end
 	end))
 
@@ -587,6 +602,9 @@ function Shove.onTrack(record, track)
 	local myPos = getSelf()
 	item.seenDistance = myPos and (record.root.Position - myPos).Magnitude or 0
 	table.insert(Shove.list, item)
+	if myPos and Settings.shoveDelay <= 0 then
+		Shove.answer(now, myPos)
+	end
 end
 
 ---A shove marker is in the enemy: it appeared just now, or it is found there by the scan. It is followed for as long
@@ -614,6 +632,9 @@ function Shove.onMarker(record, marker)
 	local myPos = getSelf()
 	item.seenDistance = myPos and (record.root.Position - myPos).Magnitude or 0
 	table.insert(Shove.list, item)
+	if myPos and Settings.shoveDelay <= 0 then
+		Shove.answer(now, myPos)
+	end
 end
 
 ---Write what became of a shove M1: where the enemy was when the shove was seen and when we answered, when it first
@@ -707,6 +728,13 @@ function Shove.step(now, myPos)
 		end
 	end
 
+	Shove.answer(now, myPos)
+end
+
+---Answer the shoves being followed whose delay is up and whose enemy is inside the zone.
+---@param now number
+---@param myPos Vector3
+function Shove.answer(now, myPos)
 	for index = #Shove.list, 1, -1 do
 		local item = Shove.list[index]
 		local record, track = item.record, item.track
@@ -769,11 +797,250 @@ function Shove.reset()
 	table.clear(Shove.traces)
 end
 
+-- Consecutive Block. A set of consecutive punches is answered with block while it lasts: the chance is rolled once for the
+-- whole set, block goes up the frame the enemy is inside the consecutive zone (the circle around us, as wide as its Zone
+-- range) and facing us, and it is let go of on the very event that ends the set, so the next M1 is ours to throw. The
+-- script never clicks for it.
+
+---Whether an enemy is inside the consecutive zone and facing us.
+---@param record table
+---@param myPos Vector3
+---@return boolean
+local function consecReady(record, myPos)
+	local toMe = (myPos - record.root.Position) * Vector3.new(1, 0, 1)
+	if toMe.Magnitude > Settings.consecRange then
+		return false
+	end
+
+	if toMe.Magnitude > 0.01 then
+		local look = record.root.CFrame.LookVector * Vector3.new(1, 0, 1)
+		if look.Magnitude > 0.01 and look.Unit:Dot(toMe.Unit) < CONSEC_AIM then
+			return false
+		end
+	end
+
+	return answerable(record)
+end
+
+---Let go of block for a set that is over, and write what became of it.
+---@param entry table
+function Consec.finish(entry)
+	if entry.finished then
+		return
+	end
+
+	entry.finished = true
+	local now = os.clock()
+	local record = entry.record
+	local held = entry.holding
+	if held then
+		entry.holding = false
+		send(RELEASE)
+	end
+
+	if not Settings.timingLog then
+		return
+	end
+
+	local ok, ping = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	ping = ok and type(ping) == "number" and ping or 0
+	if not held then
+		Log.add(string.format(
+			"%s  consec/%s  d%.1f | never inside the zone (%d studs) or facing us | ping %.0fms",
+			os.date("%H:%M:%S"),
+			entry.via,
+			entry.seenDistance,
+			Settings.consecRange,
+			ping
+		))
+		return
+	end
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hurt = humanoid and humanoid.Health < entry.health
+	Log.add(string.format(
+		"%s  consec/%s  d%.1f>d%.1f | up +%.0fms | held %.0fms%s | %s | ping %.0fms",
+		os.date("%H:%M:%S"),
+		entry.via,
+		entry.seenDistance,
+		entry.pressDistance,
+		(entry.pressedAt - entry.seenAt) * 1000,
+		(now - entry.pressedAt) * 1000,
+		entry.track and string.format(" of %.0fms", entry.track.Length * 1000) or "",
+		hurt and "HURT while up" or "not hurt",
+		ping
+	))
+end
+
+---Listen for the animation of a set stopping, so block comes down on that very event.
+---@param entry table
+---@param track AnimationTrack
+local function listenStop(entry, track)
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			entry.over = true
+			entry.record.consecDone[track] = nil
+			Consec.finish(entry)
+		end)
+	end)
+end
+
+---Judge a set for this frame. Returns true when it is over and block should be let go of.
+---@param entry table
+---@param now number
+---@param myPos Vector3
+---@return boolean
+local function consecUpdate(entry, now, myPos)
+	local record, track, marker = entry.record, entry.track, entry.marker
+	if entry.over or not record.alive or not record.root.Parent or not Settings.consecBlock or now - entry.seenAt > CONSEC_MAX then
+		return true
+	end
+
+	-- The animation stopped or began again, or with no animation the marker is gone: the punches are over.
+	if track then
+		local position = track.TimePosition
+		if not track.IsPlaying or position + 0.03 < entry.lastPos then
+			return true
+		end
+
+		entry.lastPos = position
+	elseif not (marker and marker.Parent) then
+		return true
+	end
+
+	local distance = ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude
+	if entry.holding then
+		return distance > Settings.consecRange + CONSEC_LEAVE
+	end
+
+	if consecReady(record, myPos) then
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		entry.holding = true
+		entry.pressedAt = now
+		entry.pressDistance = distance
+		entry.health = humanoid and humanoid.Health or 0
+		send(PRESS)
+	end
+
+	return false
+end
+
+---A set of consecutive punches is in progress: its animation is playing or its marker has appeared. The chance is
+---rolled once for the set, and block goes up on this very call when the enemy is already inside the zone.
+---@param record table
+---@param track AnimationTrack?
+---@param marker Instance?
+---@param via string
+function Consec.see(record, track, marker, via)
+	if not Settings.consecBlock or not record.ready or not record.alive then
+		return
+	end
+
+	record.consecDone = record.consecDone or setmetatable({}, { __mode = "k" })
+	local key = track or marker
+	if record.consecDone[key] then
+		return
+	end
+
+	record.consecDone[key] = true
+	for _, entry in ipairs(Consec.list) do
+		if entry.record == record and not entry.finished then
+			-- The marker came first: the animation now says when the set ends.
+			if track and not entry.track then
+				entry.track = track
+				entry.lastPos = track.TimePosition
+				listenStop(entry, track)
+			end
+
+			return
+		end
+	end
+
+	if math.random(100) > math.clamp(Settings.consecChance, 0, 100) then
+		return
+	end
+
+	local myPos = getSelf()
+	local now = os.clock()
+	local entry = {
+		record = record,
+		track = track,
+		marker = marker,
+		via = via,
+		seenAt = now,
+		lastPos = track and track.TimePosition or 0,
+		seenDistance = myPos and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude or 0,
+		holding = false,
+	}
+
+	table.insert(Consec.list, entry)
+	if track then
+		listenStop(entry, track)
+	end
+
+	if myPos and consecUpdate(entry, now, myPos) then
+		Consec.finish(entry)
+	end
+end
+
+---An enemy played an animation.
+---@param record table
+---@param track AnimationTrack
+function Consec.onTrack(record, track)
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if id == CONSEC_ID then
+		Consec.see(record, track, nil, "animation")
+	end
+end
+
+---One frame: judge the sets being followed, and look for a set no event announced.
+---@param now number
+---@param myPos Vector3?
+function Consec.step(now, myPos)
+	local list = Consec.list
+	for index = #list, 1, -1 do
+		local entry = list[index]
+		if entry.finished or not myPos or consecUpdate(entry, now, myPos) then
+			table.remove(list, index)
+			Consec.finish(entry)
+		end
+	end
+
+	if not Settings.consecBlock or not myPos then
+		return
+	end
+
+	local reach = Settings.consecRange + 6
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude <= reach then
+			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+				Consec.onTrack(record, track)
+			end
+		end
+	end
+end
+
+---Let go of everything.
+function Consec.reset()
+	for index = #Consec.list, 1, -1 do
+		Consec.finish(Consec.list[index])
+		table.remove(Consec.list, index)
+	end
+end
+
 -- The zone: a disc on the ground around us, as wide as the Zone range, so the range can be seen.
 local Zone = { parts = {}, params = RaycastParams.new() }
 Zone.params.FilterType = Enum.RaycastFilterType.Exclude
 Zone.specs = {
-	{ name = "shove", show = function() return Settings.shoveZone end, radius = function() return Settings.shoveRange end, color = COLORS.accent },
+	{ name = "shove", show = function() return Settings.shoveZone end, radius = function() return Settings.shoveRange end, color = COLORS.accent, lift = 0.12 },
+	{ name = "consec", show = function() return Settings.consecZone end, radius = function() return Settings.consecRange end, color = Color3.fromRGB(150, 175, 255), lift = 0.17 },
 }
 
 ---Draw each zone that is on, or hide it.
@@ -811,7 +1078,7 @@ function Zone.step()
 			-- The ground under us, so the disc lies on it; the feet are used when nothing is found.
 			Zone.params.FilterDescendantsInstances = { character, part }
 			local hit = workspace:Raycast(root.Position, Vector3.new(0, -12, 0), Zone.params)
-			local y = hit and hit.Position.Y + 0.12 or root.Position.Y - 2.9
+			local y = hit and hit.Position.Y + spec.lift or root.Position.Y - 3 + spec.lift
 			part.CFrame = CFrame.new(root.Position.X, y, root.Position.Z) * CFrame.Angles(0, 0, math.pi / 2)
 			if part.Parent ~= workspace.CurrentCamera then
 				part.Parent = workspace.CurrentCamera
@@ -1440,6 +1707,8 @@ function Gui.build()
 	Gui.slider(consec, "Block chance", "consecChance", 5, function(value)
 		return value .. "%"
 	end)
+	Gui.slider(consec, "Zone range", "consecRange", 1, studs)
+	Gui.toggle(consec, "Show zone", "consecZone")
 
 	local block = Gui.card(combat, "Auto Block", 2)
 	Gui.toggle(block, "Auto Block", "autoBlock", "keyAutoBlock")
@@ -1617,6 +1886,7 @@ function Script444.detach()
 	end
 
 	Shove.reset()
+	Consec.reset()
 	Zone.destroy()
 	Config.save()
 	Config.closed = true
@@ -1649,6 +1919,7 @@ local function initialize()
 	-- Before the physics step as well as after it, so nothing waits a frame longer than it has to.
 	local function step()
 		Script444.guard("shove", Shove.step, os.clock(), getSelf())
+		Script444.guard("consec", Consec.step, os.clock(), getSelf())
 	end
 
 	connect(runService.PreSimulation, step)
@@ -1656,7 +1927,10 @@ local function initialize()
 	connect(runService.Heartbeat, function()
 		Script444.guard("zone", Zone.step)
 	end)
-	connect(localPlayer.CharacterRemoving, Shove.reset)
+	connect(localPlayer.CharacterRemoving, function()
+		Shove.reset()
+		Consec.reset()
+	end)
 	Enemies.start()
 
 	shared.Script444 = Script444
