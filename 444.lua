@@ -42,12 +42,14 @@ local SHOVE_LIFE = 1.5
 local SHOVE_SYNC = 1
 
 -- Consecutive Block: the animation and the marker of a set of consecutive punches, how much the enemy must face us, how
--- far past the zone it may go before block is let go of, and the longest a block is held.
+-- far past the zone it may go before block is let go of, the longest a block is held, and how far ahead the enemy and
+-- we are looked at (a lunge covers the zone's edge before block, which takes half our ping to arrive, can).
 local CONSEC_ID = 10466974800
 local CONSEC_MARKER = "Consecutive Punches"
 local CONSEC_AIM = 0
 local CONSEC_LEAVE = 6
 local CONSEC_MAX = 6
+local CONSEC_LEAD = 0.15
 
 -- The three backgrounds, greyscale, embedded so the script needs no download.
 local IMAGES = {
@@ -384,6 +386,7 @@ end
 -- Shove M1 keeps its state here, so the enemy listeners below can reach it.
 local Shove = { list = {}, traces = {} }
 local Consec = { list = {} }
+local SideDash = { pending = {}, traces = {} }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -401,6 +404,7 @@ function Enemies.listen(record, source)
 	record.listener = source.AnimationPlayed:Connect(function(track)
 		Script444.guard("animation", Shove.onTrack, record, track)
 		Script444.guard("animation", Consec.onTrack, record, track)
+		Script444.guard("animation", SideDash.onTrack, record, track)
 	end)
 	table.insert(record.connections, record.listener)
 end
@@ -445,6 +449,8 @@ function Enemies.setup(model, record)
 	table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
 		if instance.Name == "Shove" then
 			Script444.guard("marker", Shove.onMarker, record, instance)
+		elseif instance.Name == "SideDash" then
+			Script444.guard("marker", SideDash.onMarker, record, instance)
 		elseif instance.Name == CONSEC_MARKER then
 			Script444.guard("marker", Consec.see, record, nil, instance, "marker")
 		end
@@ -802,13 +808,19 @@ end
 -- range) and facing us, and it is let go of on the very event that ends the set, so the next M1 is ours to throw. The
 -- script never clicks for it.
 
----Whether an enemy is inside the consecutive zone and facing us.
+---Whether an enemy is inside the consecutive zone, or will be within CONSEC_LEAD at the speeds we and it move, and
+---facing us.
 ---@param record table
 ---@param myPos Vector3
 ---@return boolean
 local function consecReady(record, myPos)
-	local toMe = (myPos - record.root.Position) * Vector3.new(1, 0, 1)
-	if toMe.Magnitude > Settings.consecRange then
+	local flat = Vector3.new(1, 0, 1)
+	local character = localPlayer.Character
+	local mine = character and character:FindFirstChild("HumanoidRootPart")
+	local mySpeed = mine and mine.AssemblyLinearVelocity * flat or Vector3.zero
+	local toMe = (myPos - record.root.Position) * flat
+	local ahead = (myPos + mySpeed * CONSEC_LEAD) - (record.root.Position + record.root.AssemblyLinearVelocity * flat * CONSEC_LEAD)
+	if math.min(toMe.Magnitude, (ahead * flat).Magnitude) > Settings.consecRange then
 		return false
 	end
 
@@ -870,7 +882,8 @@ function Consec.finish(entry)
 		entry.pressDistance,
 		(entry.pressedAt - entry.seenAt) * 1000,
 		(now - entry.pressedAt) * 1000,
-		entry.track and string.format(" of %.0fms", entry.track.Length * 1000) or "",
+		(entry.track and string.format(" of %.0fms", entry.track.Length * 1000) or "")
+			.. (entry.markerGoneAt and string.format(", marker gone +%.0fms", (entry.markerGoneAt - entry.seenAt) * 1000) or ""),
 		hurt and "HURT while up" or "not hurt",
 		ping
 	))
@@ -885,8 +898,11 @@ local function listenStop(entry, track)
 		connection = track.Stopped:Connect(function()
 			connection:Disconnect()
 			entry.over = true
-			entry.record.consecDone[track] = nil
 			Consec.finish(entry)
+			-- A track that has just stopped is still listed for a moment, so it is forgotten only after that.
+			task.delay(0.5, function()
+				entry.record.consecDone[track] = nil
+			end)
 		end)
 	end)
 end
@@ -945,7 +961,7 @@ function Consec.see(record, track, marker, via)
 
 	record.consecDone = record.consecDone or setmetatable({}, { __mode = "k" })
 	local key = track or marker
-	if record.consecDone[key] then
+	if record.consecDone[key] or (track and not track.IsPlaying) then
 		return
 	end
 
@@ -957,6 +973,17 @@ function Consec.see(record, track, marker, via)
 				entry.track = track
 				entry.lastPos = track.TimePosition
 				listenStop(entry, track)
+			end
+
+			if marker and not entry.markerSeen then
+				entry.markerSeen = true
+				pcall(function()
+					marker.AncestryChanged:Connect(function()
+						if not marker.Parent then
+							entry.markerGoneAt = os.clock()
+						end
+					end)
+				end)
 			end
 
 			return
@@ -983,6 +1010,16 @@ function Consec.see(record, track, marker, via)
 	table.insert(Consec.list, entry)
 	if track then
 		listenStop(entry, track)
+	end
+
+	if marker then
+		pcall(function()
+			marker.AncestryChanged:Connect(function()
+				if not marker.Parent then
+					entry.markerGoneAt = os.clock()
+				end
+			end)
+		end)
 	end
 
 	if myPos and consecUpdate(entry, now, myPos) then
@@ -1032,6 +1069,415 @@ function Consec.reset()
 	for index = #Consec.list, 1, -1 do
 		Consec.finish(Consec.list[index])
 		table.remove(Consec.list, index)
+	end
+end
+
+-- Side Dash M1, ported from Sil comp and kept in one piece so it can be taken out again: delete this section, the
+-- SideDash line beside Consec near the top, and its calls in Enemies.listen, Enemies.setup, step, the character
+-- removal and detach. A side dash is answered with an M1 the moment its animation is seen, from the close or the far
+-- range, each with its own delay. Nothing turns to face the enemy.
+
+-- A side dash is two animations.
+local SIDE_IDS = { [10480793962] = true, [10480796021] = true }
+
+-- A dash is answered while its animation is this young (wider close up), the same enemy once per dash, and a far dash
+-- only counts when the enemy faces us and is not already carrying itself away.
+local SIDE_START_WINDOW = 0.2
+local SIDE_CLOSE_WINDOW = 0.4
+local SIDE_COOLDOWN = 0.5
+local SIDE_AIM_DOT = 0.2
+local SIDE_AWAY_SPEED = 8
+local SIDE_AWAY_MIN = 30
+
+-- A dash is judged where it will be this far ahead, enemies this far past the ranges are still watched, close enemies
+-- have their animations listed every frame, an M1 the gap turned down is tried again this long (longer close up), a dash
+-- seen by animation but not yet answerable is kept in sight this long, and a click is held this long.
+local SIDE_LOOKAHEAD = 0.1
+local SIDE_REACH_SLACK = 10
+local SIDE_RETRY = 0.25
+local SIDE_CLOSE_RETRY = 0.4
+local SIDE_TRACK_LIFE = 0.6
+local SIDE_HOLD = 0.04
+local SIDE_FLAT = Vector3.new(1, 0, 1)
+
+---The id of an animation track, or nil.
+---@param track AnimationTrack
+---@return number?
+local function sideAnimationId(track)
+	return tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+end
+
+---Give a record what side dash keeps on it.
+---@param record table
+local function sideState(record)
+	if not record.sideTracks then
+		record.sideTracks = {}
+		record.sideMarkers = setmetatable({}, { __mode = "k" })
+		record.sideDone = setmetatable({}, { __mode = "k" })
+	end
+end
+
+---A dash is answered once, whatever shows it. The track of an animation the game plays again is the same object, so it
+---is forgotten a moment after it stops, and the next dash is seen as a new one.
+---@param record table
+---@param track AnimationTrack
+local function sideDone(record, track)
+	record.sideDone[track] = true
+	record.sideTracks[track] = nil
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.sideDone[track] = nil
+			end)
+		end)
+	end)
+end
+
+---How far an enemy is, or will be a moment from now when that is nearer.
+---@param root BasePart
+---@param myPos Vector3
+---@return number
+local function dashDistance(root, myPos)
+	local distance = (root.Position - myPos).Magnitude
+	local ahead = (root.Position + root.AssemblyLinearVelocity * SIDE_FLAT * SIDE_LOOKAHEAD - myPos).Magnitude
+	return math.min(distance, ahead)
+end
+
+---The delay and the name of the zone a distance falls in, or nil.
+---@param distance number
+---@return number?, string?
+local function pickZone(distance)
+	if distance <= Settings.closeRange then
+		return Settings.closeDelay / 1000, "close"
+	end
+
+	if distance <= Settings.farRange then
+		return Settings.farDelay / 1000, "far"
+	end
+
+	return nil, nil
+end
+
+---How squarely an enemy faces us, from -1 to 1.
+---@param root BasePart
+---@param myPos Vector3
+---@return number
+local function sideAim(root, myPos)
+	local toMe = (myPos - root.Position) * SIDE_FLAT
+	local look = root.CFrame.LookVector * SIDE_FLAT
+	if toMe.Magnitude < 0.01 or look.Magnitude < 0.01 then
+		return 1
+	end
+
+	return math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)
+end
+
+---Whether an enemy is already moving away from us fast.
+---@param root BasePart
+---@param myPos Vector3
+---@return boolean
+local function movingAway(root, myPos)
+	local flat = root.AssemblyLinearVelocity * SIDE_FLAT
+	local offset = (myPos - root.Position) * SIDE_FLAT
+	if flat.Magnitude < SIDE_AWAY_MIN or offset.Magnitude < 0.1 then
+		return false
+	end
+
+	return flat:Dot(offset.Unit) < -SIDE_AWAY_SPEED
+end
+
+---Start a trace for a dash that is about to be answered.
+---@param record table
+---@param now number
+---@param seenAt number
+---@param zone string
+---@param via string
+---@param distance number
+---@param age number?
+local function sideBegin(record, now, seenAt, zone, via, distance, age)
+	if not Settings.timingLog then
+		record.sideTrace = nil
+		return
+	end
+
+	record.sideTrace = { startAt = now, seenAt = seenAt, zone = zone, via = via, distance = distance, age = age }
+end
+
+---The M1 for a traced dash has gone out.
+---@param record table
+---@param now number
+local function sideSent(record, now)
+	local trace = record.sideTrace
+	if not trace or trace.sentAt then
+		return
+	end
+
+	trace.sentAt = now
+	trace.health = record.humanoid.Health
+	table.insert(SideDash.traces, record)
+end
+
+---Write a finished trace.
+---@param record table
+---@param landed number? Seconds from the send to the hit, nil when it never showed.
+local function sideFinish(record, landed)
+	local trace = record.sideTrace
+	record.sideTrace = nil
+	local ok, ping = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	Log.add(string.format(
+		"%s  side dash  %s/%s  d%.1f  age %s | decide %.0fms | send %.0fms | hit %s | ping %.0fms",
+		os.date("%H:%M:%S"),
+		trace.zone,
+		trace.via,
+		trace.distance,
+		trace.age and string.format("%.0fms", trace.age * 1000) or "n/a",
+		(trace.startAt - trace.seenAt) * 1000,
+		(trace.sentAt - trace.startAt) * 1000,
+		landed and string.format("%.0fms", landed * 1000) or "none",
+		ok and type(ping) == "number" and ping or 0
+	))
+end
+
+---Watch the traced enemies for the hit: their health dropping or a ragdoll showing.
+---@param now number
+local function sideTraces(now)
+	for index = #SideDash.traces, 1, -1 do
+		local record = SideDash.traces[index]
+		local trace = record.sideTrace
+		if not trace then
+			table.remove(SideDash.traces, index)
+		elseif not record.alive or record.humanoid.Health < trace.health or record.model:FindFirstChild("Ragdoll") then
+			table.remove(SideDash.traces, index)
+			sideFinish(record, now - trace.sentAt)
+		elseif now - trace.sentAt > 1 then
+			table.remove(SideDash.traces, index)
+			sideFinish(record, nil)
+		end
+	end
+end
+
+---Click at the dasher on the same frame. sendM1 lets go of block first when we are blocking.
+---@param record table
+---@return boolean done False when only the M1 gap turned it down, so it is worth another try.
+---@return boolean sent
+local function answerSide(record)
+	if not Settings.sideM1 or not record.alive or not answerable(record) or not canM1(record) then
+		return true, false
+	end
+
+	if sendM1(SIDE_HOLD) then
+		record.sideAnsweredAt = os.clock()
+		return true, true
+	end
+
+	return not (M1.nextAt > os.clock()), false
+end
+
+---A side dash has just begun. Answered on this very frame, or when its delay is up. Returns whether the dash is dealt
+---with: answered, queued, already answered by another signal, or too old to be answered.
+---@param record table
+---@param myPos Vector3
+---@param now number
+---@param age number? How far into its animation the dash was when seen.
+---@param track AnimationTrack? The animation it was seen by: the answer is dropped once it stops.
+---@param via string Which signal saw it, for the log.
+---@return boolean
+local function startSide(record, myPos, now, age, track, via)
+	if record.sideAt and now - record.sideAt < SIDE_COOLDOWN then
+		return true
+	end
+
+	if isrbxactive and not isrbxactive() then
+		return false
+	end
+
+	local distance = dashDistance(record.root, myPos)
+	local delay, zone = pickZone(distance)
+	if not zone then
+		return false
+	end
+
+	-- Close up the window is wider, and the dash is taken from any side, aimed or not.
+	if age and age > (zone == "close" and SIDE_CLOSE_WINDOW or SIDE_START_WINDOW) then
+		return true
+	end
+
+	if zone == "far" and (sideAim(record.root, myPos) < SIDE_AIM_DOT or movingAway(record.root, myPos)) then
+		return false
+	end
+
+	if not answerable(record) then
+		return false
+	end
+
+	record.sideAt = now
+	sideBegin(record, now, (track and record.sideTracks[track]) or now, zone, via, distance, age)
+	local retry = zone == "close" and SIDE_CLOSE_RETRY or SIDE_RETRY
+	if delay <= 0 then
+		local done, sent = answerSide(record)
+		if sent then
+			sideSent(record, os.clock())
+		end
+
+		if not done then
+			-- The gap after an earlier M1 turned it down: try again every frame while the dash is young.
+			table.insert(SideDash.pending, { record = record, track = track, dueAt = now, expiresAt = now + retry })
+		end
+	else
+		table.insert(SideDash.pending, { record = record, track = track, dueAt = now + delay, expiresAt = now + delay + retry })
+	end
+
+	return true
+end
+
+---Send the answers whose delay is up, and drop the ones that took too long, whose dash is over, or that no longer
+---make sense.
+---@param now number
+local function stepPending(now)
+	local pending = SideDash.pending
+	for index = #pending, 1, -1 do
+		local item = pending[index]
+		if now > item.expiresAt or not item.record.alive or not Settings.sideM1 or (item.track and not item.track.IsPlaying) then
+			table.remove(pending, index)
+		elseif now >= item.dueAt then
+			local done, sent = answerSide(item.record)
+			if sent then
+				sideSent(item.record, os.clock())
+			end
+
+			if done then
+				table.remove(pending, index)
+			end
+		end
+	end
+end
+
+---An enemy played an animation: a side dash is answered the moment it is seen, and kept in sight until it is.
+---@param record table
+---@param track AnimationTrack
+function SideDash.onTrack(record, track)
+	if not Settings.sideM1 or not record.ready or not record.alive then
+		return
+	end
+
+	local id = sideAnimationId(track)
+	sideState(record)
+	if not id or not SIDE_IDS[id] or record.sideDone[track] or not track.IsPlaying then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	-- Not in range yet or not answerable yet: step looks again every frame while the dash is young.
+	if startSide(record, myPos, os.clock(), track.TimePosition, track, "animation") then
+		sideDone(record, track)
+	else
+		record.sideTracks[track] = os.clock()
+	end
+end
+
+---A SideDash marker is in an enemy's character: it appeared just now, or the scan found it there. It comes after the
+---animation, so it only answers a dash nothing else saw, once per marker, and it is judged by how long it has been
+---seen, so a marker that stays does not answer a dash that is long over.
+---@param record table
+---@param marker Instance
+function SideDash.onMarker(record, marker)
+	if not Settings.sideM1 or not record.ready or not record.alive then
+		return
+	end
+
+	sideState(record)
+	if record.sideDone[marker] then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	local now = os.clock()
+	record.sideMarkers[marker] = record.sideMarkers[marker] or now
+	if startSide(record, myPos, now, now - record.sideMarkers[marker], nil, "marker") then
+		record.sideDone[marker] = true
+	end
+end
+
+---One frame of side dash M1: the dashes seen so far are kept in sight until they are answered, and close enemies are
+---checked for a track the event missed.
+---@param now number
+---@param myPos Vector3?
+function SideDash.step(now, myPos)
+	if #SideDash.traces > 0 then
+		sideTraces(now)
+	end
+
+	if not Settings.sideM1 then
+		if #SideDash.pending > 0 then
+			table.clear(SideDash.pending)
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	-- Persistent detection: nothing depends on an event arriving. Every frame, each enemy near enough has its playing
+	-- animations listed and its character searched for the marker, so a dash is found whether its event fired or not.
+	Enemies.sync(now)
+	stepPending(now)
+
+	local reach = SIDE_REACH_SLACK + math.max(Settings.closeRange, Settings.farRange)
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and record.humanoid.Health > 0 then
+			sideState(record)
+			local distance = (record.root.Position - myPos).Magnitude
+			if distance <= reach then
+				for track, seenAt in pairs(record.sideTracks) do
+					if not track.IsPlaying or now - seenAt > SIDE_TRACK_LIFE or record.sideDone[track] then
+						record.sideTracks[track] = nil
+					elseif startSide(record, myPos, now, track.TimePosition, track, "animation") then
+						sideDone(record, track)
+					end
+				end
+
+				for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+					local id = sideAnimationId(track)
+					if id and SIDE_IDS[id] and not record.sideDone[track] and not record.sideTracks[track] then
+						SideDash.onTrack(record, track)
+					end
+				end
+
+				local marker = record.model:FindFirstChild("SideDash", true)
+				if marker then
+					SideDash.onMarker(record, marker)
+				end
+			end
+		end
+	end
+end
+
+---Forget everything a side dash was about to do.
+function SideDash.reset()
+	table.clear(SideDash.pending)
+	table.clear(SideDash.traces)
+	for _, record in pairs(Enemies.byModel) do
+		if record.sideTracks then
+			table.clear(record.sideTracks)
+		end
+
+		record.sideAt = nil
+		record.sideTrace = nil
 	end
 end
 
@@ -1887,6 +2333,7 @@ function Script444.detach()
 
 	Shove.reset()
 	Consec.reset()
+	SideDash.reset()
 	Zone.destroy()
 	Config.save()
 	Config.closed = true
@@ -1920,6 +2367,7 @@ local function initialize()
 	local function step()
 		Script444.guard("shove", Shove.step, os.clock(), getSelf())
 		Script444.guard("consec", Consec.step, os.clock(), getSelf())
+		Script444.guard("side dash", SideDash.step, os.clock(), getSelf())
 	end
 
 	connect(runService.PreSimulation, step)
@@ -1930,6 +2378,7 @@ local function initialize()
 	connect(localPlayer.CharacterRemoving, function()
 		Shove.reset()
 		Consec.reset()
+		SideDash.reset()
 	end)
 	Enemies.start()
 
