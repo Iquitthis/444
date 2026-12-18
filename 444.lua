@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.0"
+local VERSION = "0.2.2"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -33,15 +33,14 @@ local M1_HOLD = 0.06
 local M1_RESUME = 0.26
 
 -- Shove M1: the shove animation, how near the enemy must be (not shown anywhere), how much it must face us (the
--- cosine of the angle), how long before the same enemy is answered again, how long a shove is followed, how long a
--- shove known only by its marker is followed, and how often animations are listed.
+-- cosine of the angle), how long before the same enemy is answered again, how long a shove is followed, and how
+-- often the fighters in the folder are matched against the ones listened to.
 local SHOVE_ID = 10471336737
 local SHOVE_RANGE = 8
 local SHOVE_AIM = 0
 local SHOVE_COOLDOWN = 0.6
 local SHOVE_LIFE = 1.5
-local SHOVE_MARKER_LIFE = 0.5
-local SHOVE_SCAN = 0.05
+local SHOVE_SYNC = 1
 
 -- The three backgrounds, greyscale, embedded so the script needs no download.
 local IMAGES = {
@@ -375,6 +374,36 @@ local Shove = { list = {}, traces = {} }
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
 
+---Listen to a fighter's animations through one source: the animator when it has one, else the humanoid, which repeats
+---the animator's events, so listening to both would answer twice. A listener on another source is let go of.
+---@param record table
+---@param source Instance
+function Enemies.listen(record, source)
+	if record.listener then
+		record.listener:Disconnect()
+	end
+
+	record.source = source
+	record.listener = source.AnimationPlayed:Connect(function(track)
+		Script444.guard("animation", Shove.onTrack, record, track)
+	end)
+	table.insert(record.connections, record.listener)
+end
+
+---Make sure a fighter is listened to through the source it has now: its animator can appear or be replaced after
+---it was added.
+---@param record table
+function Enemies.refresh(record)
+	if not record.ready or not record.humanoid.Parent then
+		return
+	end
+
+	local source = record.humanoid:FindFirstChildOfClass("Animator") or record.humanoid
+	if source ~= record.source then
+		Enemies.listen(record, source)
+	end
+end
+
 ---Connect one fighter's listeners. Yields while its parts arrive.
 ---@param model Instance
 ---@param record table
@@ -395,32 +424,12 @@ function Enemies.setup(model, record)
 	record.humanoid = humanoid
 	record.root = root
 
-	-- One listener on the animator: the humanoid repeats the animator's events, so listening to both answers twice.
-	local function listen(source)
-		record.source = source
-		local connection = source.AnimationPlayed:Connect(function(track)
-			Script444.guard("animation", Shove.onTrack, record, track)
-		end)
-		table.insert(record.connections, connection)
-		return connection
-	end
-
-	local animator = humanoid:FindFirstChildOfClass("Animator")
-	local first = listen(animator or humanoid)
-	if not animator then
-		table.insert(record.connections, humanoid.ChildAdded:Connect(function(child)
-			if child:IsA("Animator") and first then
-				first:Disconnect()
-				first = nil
-				listen(child)
-			end
-		end))
-	end
+	Enemies.listen(record, humanoid:FindFirstChildOfClass("Animator") or humanoid)
 
 	-- The marker comes after the animation, so it only catches a shove the animation did not announce.
 	table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
 		if instance.Name == "Shove" then
-			Script444.guard("marker", Shove.onMarker, record)
+			Script444.guard("marker", Shove.onMarker, record, instance)
 		end
 	end))
 
@@ -429,6 +438,31 @@ function Enemies.setup(model, record)
 	end))
 	record.ready = true
 	record.alive = humanoid.Health > 0
+end
+
+---Match the fighters in the folder against the ones listened to: one missed, or one whose model was replaced, is
+---picked up here.
+---@param now number
+function Enemies.sync(now)
+	local live = Enemies.live
+	if not live or now - (Enemies.syncAt or 0) < SHOVE_SYNC then
+		return
+	end
+
+	Enemies.syncAt = now
+	for _, model in ipairs(live:GetChildren()) do
+		if not Enemies.byModel[model] then
+			Enemies.add(model)
+		end
+	end
+
+	for model, record in pairs(Enemies.byModel) do
+		if model.Parent ~= live then
+			Enemies.remove(model)
+		else
+			Enemies.refresh(record)
+		end
+	end
 end
 
 ---Start listening to a fighter.
@@ -474,6 +508,7 @@ function Enemies.start()
 			return
 		end
 
+		Enemies.live = live
 		for _, model in ipairs(live:GetChildren()) do
 			Enemies.add(model)
 		end
@@ -495,9 +530,9 @@ function Script444.guard(name, callback, ...)
 	return ok
 end
 
--- Shove M1. An enemy's shove is answered with an M1 that cuts it off. The animation is the trigger, because it
--- arrives before the marker; the marker only catches a shove the animation did not announce, and each frame the
--- animations of every enemy in reach are listed as well, in case an event was missed. The enemy has to be inside
+-- Shove M1. An enemy's shove is answered with an M1 that cuts it off. Detection does not rest on an event: each
+-- frame the animations and the marker of every enemy in reach are read as they are, and the events (the animation
+-- played, the marker added) only make the first look come sooner. The enemy has to be inside
 -- SHOVE_RANGE and facing us, both judged again when the delay is up, and the click goes out through our own block.
 
 ---Whether a shove can be answered now: close enough, aimed our way, and neither of us in a state that makes it
@@ -554,16 +589,18 @@ function Shove.onTrack(record, track)
 	end
 end
 
----The shove marker appeared. If the animation already queued this shove nothing happens; if not, the animation is
----looked for, and failing that the shove is queued without one.
+---A shove marker is in the enemy: it appeared just now, or it is found there by the scan. It is followed for as long
+---as it is there. If the animation already queued this shove, or this marker was answered, nothing happens.
 ---@param record table
-function Shove.onMarker(record)
-	if not Settings.shoveM1 or not record.ready or not record.alive then
+---@param marker Instance
+function Shove.onMarker(record, marker)
+	if not Settings.shoveM1 or not record.ready or not record.alive or record.shoveDone[marker] then
 		return
 	end
 
 	local now = os.clock()
 	if record.shoveAt and now - record.shoveAt < SHOVE_COOLDOWN then
+		record.shoveDone[marker] = true
 		return
 	end
 
@@ -573,7 +610,7 @@ function Shove.onMarker(record)
 		end
 	end
 
-	local item = { record = record, seenAt = now, via = "marker", expiresAt = now + SHOVE_MARKER_LIFE }
+	local item = { record = record, marker = marker, seenAt = now, via = "marker" }
 	table.insert(Shove.list, item)
 	local myPos = getSelf()
 	if myPos and shoveReady(record, myPos) then
@@ -651,14 +688,19 @@ function Shove.step(now, myPos)
 		return
 	end
 
-	-- Enemies inside the range have their animations listed, so a shove whose event was missed still counts.
-	if now - (Shove.scanAt or 0) >= SHOVE_SCAN then
-		Shove.scanAt = now
-		for _, record in pairs(Enemies.byModel) do
-			if record.ready and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude <= SHOVE_RANGE + 6 then
-				for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
-					Shove.onTrack(record, track)
-				end
+	-- Persistent detection: nothing depends on an event arriving. Every frame, each enemy near enough has its playing
+	-- animations listed and its character searched for the shove marker, so a shove is found whether its event fired
+	-- or not, whether its marker came before we listened or after, and whichever of the two shows first.
+	Enemies.sync(now)
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude <= SHOVE_RANGE + 6 then
+			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+				Shove.onTrack(record, track)
+			end
+
+			local marker = record.model:FindFirstChild("Shove", true)
+			if marker then
+				Shove.onMarker(record, marker)
 			end
 		end
 	end
@@ -669,9 +711,12 @@ function Shove.step(now, myPos)
 		local gone = not record.alive or not record.root.Parent
 		if track and not track.IsPlaying then
 			gone = true
-		elseif not track and now > item.expiresAt then
+		elseif not track and not (item.marker and item.marker.Parent) then
 			gone = true
-		elseif track and now - item.seenAt > SHOVE_LIFE then
+		elseif now - item.seenAt > SHOVE_LIFE then
+			gone = true
+		elseif record.shoveAt and record.shoveAt >= item.seenAt then
+			-- Another signal already answered this shove.
 			gone = true
 		end
 
@@ -688,6 +733,10 @@ function Shove.step(now, myPos)
 					record.shoveAt = now
 					if track then
 						record.shoveDone[track] = true
+					end
+
+					if item.marker then
+						record.shoveDone[item.marker] = true
 					end
 
 					table.remove(Shove.list, index)
@@ -1169,6 +1218,9 @@ end
 ---@param open boolean
 function Gui.setOpen(open)
 	Gui.window.Visible = open
+	if Gui.opener then
+		Gui.opener.Visible = not open
+	end
 end
 
 ---Use one of the three pictures as the background.
@@ -1250,6 +1302,51 @@ function Gui.build()
 	})
 	corner(Gui.toast, 3)
 	create("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, Gui.toast)
+
+	-- A small button that opens the window again once it is closed. It can be dragged; a press that did not move opens.
+	Gui.opener = create("TextButton", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 10, 0.5, 0),
+		Size = UDim2.fromOffset(36, 36),
+		BackgroundColor3 = COLORS.bar,
+		BackgroundTransparency = 0.15,
+		BorderSizePixel = 0,
+		Text = "444",
+		TextColor3 = COLORS.ink,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		AutoButtonColor = false,
+		Visible = false,
+	}, Gui.gui)
+	corner(Gui.opener, 6)
+	stroke(Gui.opener, 0.75)
+	connect(Gui.opener.InputBegan, function(input)
+		if not isPointer(input) then
+			return
+		end
+
+		local start = input.Position
+		local origin = Gui.opener.Position
+		local moved = false
+		Gui.beginDrag(input, function(position)
+			local offset = position - start
+			if offset.Magnitude > 4 then
+				moved = true
+			end
+
+			Gui.opener.Position = UDim2.new(origin.X.Scale, origin.X.Offset + offset.X, origin.Y.Scale, origin.Y.Offset + offset.Y)
+		end)
+		Gui.openerMoved = function()
+			return moved
+		end
+	end)
+	connect(Gui.opener.InputEnded, function(input)
+		if isPointer(input) and Gui.openerMoved and not Gui.openerMoved() then
+			Gui.setOpen(true)
+		end
+
+		Gui.openerMoved = nil
+	end)
 
 	local studs = function(value)
 		return value .. " studs"
