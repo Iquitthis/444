@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.3"
+local VERSION = "0.2.4"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -98,6 +98,8 @@ local DEFAULTS = {
 	blockHold = 250,
 	timingLog = false,
 	background = 2,
+	whitelistFriends = false,
+	whitelist = "",
 	keyMenu = "RightShift",
 }
 
@@ -197,6 +199,9 @@ function Config.load()
 				Settings[key] = data[key]
 			end
 		end
+
+		-- The whitelist is user ids and commas; anything else in it is dropped, the ids stay.
+		Settings.whitelist = string.sub((string.gsub(Settings.whitelist, "[^%d,]", "")), 1, 4000)
 	end
 
 	Config.loaded = true
@@ -391,6 +396,141 @@ local SideDash = { pending = {}, traces = {} }
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
 
+-- Whitelist.
+
+-- Players the features ignore. The manual choices are kept in the settings as a list of user ids; friends are ignored
+-- on top of that while the friend check is on. An ignored player is simply not listened to, so no feature reacts to
+-- them, and listening starts again the moment they are taken off.
+local Whitelist = { friends = {}, asked = {}, redraw = nil }
+
+---The player behind a fighter model, when there is one.
+---@param model Instance
+---@return Player?
+function Whitelist.playerOf(model)
+	local player = playersService:GetPlayerFromCharacter(model)
+	if player then
+		return player
+	end
+
+	local named = playersService:FindFirstChild(model.Name)
+	return named and named:IsA("Player") and named or nil
+end
+
+---Whether this player is on the manual list.
+---@param player Player
+---@return boolean
+function Whitelist.manual(player)
+	return string.find("," .. Settings.whitelist .. ",", "," .. player.UserId .. ",", 1, true) ~= nil
+end
+
+---Whether the features ignore this player.
+---@param player Player
+---@return boolean
+function Whitelist.has(player)
+	return Whitelist.manual(player) or (Settings.whitelistFriends and Whitelist.friends[player.UserId] == true)
+end
+
+---Whether the features ignore the player behind this model.
+---@param model Instance
+---@return boolean
+function Whitelist.hasModel(model)
+	local player = Whitelist.playerOf(model)
+	return player ~= nil and player ~= localPlayer and Whitelist.has(player)
+end
+
+---The manual list with a player put on or taken off, as the text the setting keeps.
+---@param player Player
+---@param on boolean
+---@return string
+function Whitelist.listFor(player, on)
+	local ids = {}
+	for id in string.gmatch(Settings.whitelist, "%d+") do
+		ids[tonumber(id)] = true
+	end
+
+	ids[player.UserId] = on or nil
+
+	local list = {}
+	for id in pairs(ids) do
+		table.insert(list, string.format("%d", id))
+	end
+
+	table.sort(list)
+	return table.concat(list, ",")
+end
+
+---Redraw the list after the ignored players change.
+function Whitelist.apply()
+	-- A friend check can answer after detach.
+	if Script444.detached then
+		return
+	end
+
+	local live = Enemies.live
+	if live then
+		for _, child in ipairs(live:GetChildren()) do
+			if child:IsA("Model") then
+				if Whitelist.hasModel(child) then
+					Enemies.remove(child)
+				else
+					Enemies.add(child)
+				end
+			end
+		end
+	end
+
+	if Whitelist.redraw then
+		Whitelist.redraw()
+	end
+end
+
+---Ask once whether a player is a friend, without holding anything up. The answer is applied when it is in.
+---@param player Player
+function Whitelist.checkFriend(player)
+	local id = player.UserId
+	if player == localPlayer or Whitelist.asked[id] then
+		return
+	end
+
+	Whitelist.asked[id] = true
+	task.spawn(function()
+		local ok, friend = pcall(function()
+			return localPlayer:IsFriendsWith(id)
+		end)
+
+		if not ok then
+			Whitelist.asked[id] = nil
+		elseif friend then
+			Whitelist.friends[id] = true
+			Whitelist.apply()
+		end
+	end)
+end
+
+---Start following who is in the server.
+function Whitelist.start()
+	for _, player in ipairs(playersService:GetPlayers()) do
+		Whitelist.checkFriend(player)
+	end
+
+	connect(playersService.PlayerAdded, function(player)
+		Whitelist.checkFriend(player)
+		if Whitelist.redraw then
+			Whitelist.redraw()
+		end
+	end)
+
+	-- The player is still counted while this fires, so the list is drawn a moment later.
+	connect(playersService.PlayerRemoving, function()
+		task.defer(function()
+			if Whitelist.redraw then
+				Whitelist.redraw()
+			end
+		end)
+	end)
+end
+
+
 ---Listen to a fighter's animations through one source: the animator when it has one, else the humanoid, which repeats
 ---the animator's events, so listening to both would answer twice. A listener on another source is let go of.
 ---@param record table
@@ -491,7 +631,7 @@ end
 ---Start listening to a fighter.
 ---@param model Instance
 function Enemies.add(model)
-	if Script444.detached or Enemies.byModel[model] or not model:IsA("Model") or model == localPlayer.Character then
+	if Script444.detached or Enemies.byModel[model] or not model:IsA("Model") or model == localPlayer.Character or Whitelist.hasModel(model) then
 		return
 	end
 
@@ -1656,6 +1796,11 @@ function Gui.set(key, value)
 		refresh()
 	end
 
+	-- Who is ignored changed: listen to the right fighters.
+	if key == "whitelist" or key == "whitelistFriends" then
+		Whitelist.apply()
+	end
+
 	Config.queueSave()
 end
 
@@ -1839,6 +1984,73 @@ function Gui.toggle(body, title, key, keyKey)
 	if keyKey then
 		keyPill(row, keyKey)
 	end
+end
+
+---A checkbox row that is not tied to a setting: `read` says whether it is ticked, `write` runs when it is pressed.
+---The detail sits at the right. Returns the function that redraws the tick.
+---@param body Frame
+---@param title string
+---@param detail string?
+---@param read function
+---@param write function
+---@return function
+function Gui.check(body, title, detail, read, write)
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	local box = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 10, 0.5, 0),
+		Size = UDim2.fromOffset(13, 13),
+		BackgroundColor3 = COLORS.field,
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+	}, row)
+	corner(box, 2)
+	local edge = stroke(box, 0.6)
+
+	-- The tick: two short bars.
+	local tick = {}
+	for index, spec in ipairs({
+		{ Vector2.new(4, 7.5), Vector2.new(1.5, 4), -45 },
+		{ Vector2.new(7, 6.5), Vector2.new(1.5, 7), 45 },
+	}) do
+		tick[index] = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(spec[1].X, spec[1].Y),
+			Size = UDim2.fromOffset(spec[2].X, spec[2].Y),
+			Rotation = spec[3],
+			BackgroundColor3 = COLORS.dark,
+			BorderSizePixel = 0,
+			Visible = false,
+		}, box)
+	end
+
+	label(row, { Position = UDim2.fromOffset(32, 0), Size = UDim2.new(0.55, -32, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
+	if detail then
+		label(row, {
+			Position = UDim2.new(0.55, 0, 0, 0),
+			Size = UDim2.new(0.45, -10, 1, 0),
+			Text = detail,
+			TextColor3 = COLORS.dim,
+			TextSize = 10,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	end
+
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, row)
+	local function refresh()
+		local on = read() == true
+		box.BackgroundColor3 = on and COLORS.accent or COLORS.field
+		box.BackgroundTransparency = on and 0 or 0.2
+		edge.Transparency = on and 1 or 0.6
+		for _, bar in ipairs(tick) do
+			bar.Visible = on
+		end
+	end
+
+	refresh()
+	connect(hit.MouseButton1Click, write)
+	return refresh
 end
 
 ---A slider bound to a setting.
@@ -2228,6 +2440,113 @@ function Gui.build()
 	Log.onChange = redrawLog
 	redrawLog()
 
+	-- Whitelist: players the features ignore.
+	local whitelist = Gui.addTab("Whitelist")
+
+	local friendBody = Gui.card(whitelist, "Friends", 1)
+	Gui.toggle(friendBody, "Friend check", "whitelistFriends")
+
+	-- How many of the players here are ignored now.
+	local ignoredRow = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(friendBody) }, friendBody)
+	label(ignoredRow, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -90, 1, 0), Text = "Ignored now" })
+	local ignoredCount = label(ignoredRow, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(70, 18),
+		Text = "0",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+
+	local listBody = Gui.card(whitelist, "Players in server", 2)
+	local emptyNote = label(listBody, {
+		Size = UDim2.new(1, 0, 0, 26),
+		Text = "No other players",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		LayoutOrder = 2,
+	})
+
+	local playerRows = {}
+	local shownSignature = nil
+
+	---Redraw every tick from the list: ticked when the player is ignored.
+	local function paintRows()
+		for _, refresh in ipairs(playerRows) do
+			refresh()
+		end
+
+		local count = 0
+		for _, player in ipairs(playersService:GetPlayers()) do
+			if player ~= localPlayer and Whitelist.has(player) then
+				count += 1
+			end
+		end
+
+		ignoredCount.Text = tostring(count)
+	end
+
+	---One row per other player: the display name, the username beside it, and a tick.
+	local function rebuildPlayers()
+		for _, child in ipairs(listBody:GetChildren()) do
+			if child:IsA("Frame") and child.LayoutOrder > 1 then
+				child:Destroy()
+			end
+		end
+
+		table.clear(playerRows)
+
+		local players = {}
+		for _, player in ipairs(playersService:GetPlayers()) do
+			if player ~= localPlayer then
+				table.insert(players, player)
+			end
+		end
+
+		table.sort(players, function(a, b)
+			return string.lower(a.DisplayName) < string.lower(b.DisplayName)
+		end)
+
+		emptyNote.Visible = #players == 0
+		emptyNote.LayoutOrder = 2
+		Gui.orders[listBody] = 2
+		for _, player in ipairs(players) do
+			local friend = Whitelist.friends[player.UserId] == true
+			local refresh = Gui.check(listBody, player.DisplayName, "@" .. player.Name .. (friend and "  -  friend" or ""), function()
+				return Whitelist.has(player)
+			end, function()
+				Gui.set("whitelist", Whitelist.listFor(player, not Whitelist.manual(player)))
+			end)
+
+			table.insert(playerRows, refresh)
+		end
+
+		paintRows()
+	end
+
+	---Rebuild the list when someone joins, leaves or turns out to be a friend; otherwise only redraw the ticks.
+	function Whitelist.redraw()
+		local parts = {}
+		for _, player in ipairs(playersService:GetPlayers()) do
+			if player ~= localPlayer then
+				table.insert(parts, player.UserId .. (Whitelist.friends[player.UserId] and "f" or ""))
+			end
+		end
+
+		table.sort(parts)
+		local signature = table.concat(parts, ",")
+		if signature ~= shownSignature then
+			shownSignature = signature
+			rebuildPlayers()
+		else
+			paintRows()
+		end
+	end
+
+	Gui.bindRefresh("whitelist", paintRows)
+	Gui.bindRefresh("whitelistFriends", paintRows)
+	Whitelist.redraw()
+
 	-- Settings: the background and the menu key.
 	local settings = Gui.addTab("Settings")
 	local background = Gui.card(settings, "Background", 1)
@@ -2381,6 +2700,7 @@ local function initialize()
 		SideDash.reset()
 	end)
 	Enemies.start()
+	Whitelist.start()
 
 	shared.Script444 = Script444
 	Gui.notify("444 " .. VERSION .. " loaded")
