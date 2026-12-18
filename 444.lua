@@ -32,11 +32,10 @@ local M1_GAP = 0.12
 local M1_HOLD = 0.06
 local M1_RESUME = 0.26
 
--- Shove M1: the shove animation, how near the enemy must be (not shown anywhere), how much it must face us (the
+-- Shove M1: the shove animation, how much the enemy must face us (the
 -- cosine of the angle), how long before the same enemy is answered again, how long a shove is followed, and how
 -- often the fighters in the folder are matched against the ones listened to.
 local SHOVE_ID = 10471336737
-local SHOVE_RANGE = 8
 local SHOVE_AIM = 0
 local SHOVE_COOLDOWN = 0.6
 local SHOVE_LIFE = 1.5
@@ -68,6 +67,8 @@ local DEFAULTS = {
 	shoveM1 = false,
 	keyShoveM1 = "None",
 	shoveDelay = 100,
+	shoveRange = 8,
+	shoveZone = false,
 	consecBlock = false,
 	keyConsecBlock = "None",
 	consecChance = 100,
@@ -90,6 +91,7 @@ local DEFAULTS = {
 
 local RANGES = {
 	shoveDelay = { 50, 400 },
+	shoveRange = { 0, 12 },
 	consecChance = { 0, 100 },
 	closeRange = { 3, 40 },
 	closeDelay = { 0, 300 },
@@ -533,7 +535,7 @@ end
 -- Shove M1. An enemy's shove is answered with an M1 that cuts it off. Detection does not rest on an event: each
 -- frame the animations and the marker of every enemy in reach are read as they are, and the events (the animation
 -- played, the marker added) only make the first look come sooner. The enemy has to be inside
--- SHOVE_RANGE and facing us, both judged again when the delay is up, and the click goes out through our own block.
+-- the shove zone (the circle around us, as wide as the Zone range) and facing us, both judged again when the delay is up, and the click goes out through our own block.
 
 ---Whether a shove can be answered now: close enough, aimed our way, and neither of us in a state that makes it
 ---pointless.
@@ -542,7 +544,7 @@ end
 ---@return boolean
 local function shoveReady(record, myPos)
 	local toMe = (myPos - record.root.Position) * Vector3.new(1, 0, 1)
-	if (record.root.Position - myPos).Magnitude > SHOVE_RANGE then
+	if toMe.Magnitude > Settings.shoveRange then
 		return false
 	end
 
@@ -693,7 +695,7 @@ function Shove.step(now, myPos)
 	-- or not, whether its marker came before we listened or after, and whichever of the two shows first.
 	Enemies.sync(now)
 	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude <= SHOVE_RANGE + 6 then
+		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude <= Settings.shoveRange + 6 then
 			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
 				Shove.onTrack(record, track)
 			end
@@ -765,6 +767,65 @@ end
 function Shove.reset()
 	table.clear(Shove.list)
 	table.clear(Shove.traces)
+end
+
+-- The zone: a disc on the ground around us, as wide as the Zone range, so the range can be seen.
+local Zone = { parts = {}, params = RaycastParams.new() }
+Zone.params.FilterType = Enum.RaycastFilterType.Exclude
+Zone.specs = {
+	{ name = "shove", show = function() return Settings.shoveZone end, radius = function() return Settings.shoveRange end, color = COLORS.accent },
+}
+
+---Draw each zone that is on, or hide it.
+function Zone.step()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	for _, spec in ipairs(Zone.specs) do
+		local part = Zone.parts[spec.name]
+		local radius = spec.radius()
+		if not (spec.show() and root and radius > 0) then
+			if part and part.Parent then
+				part.Parent = nil
+			end
+		else
+			if not part then
+				part = Instance.new("Part")
+				part.Name = "Zone"
+				part.Shape = Enum.PartType.Cylinder
+				part.Anchored = true
+				part.CanCollide = false
+				part.CanTouch = false
+				part.CanQuery = false
+				part.CastShadow = false
+				part.Material = Enum.Material.Neon
+				part.Color = spec.color
+				part.Transparency = 0.8
+				Zone.parts[spec.name] = part
+			end
+
+			local size = Vector3.new(0.2, radius * 2, radius * 2)
+			if part.Size ~= size then
+				part.Size = size
+			end
+
+			-- The ground under us, so the disc lies on it; the feet are used when nothing is found.
+			Zone.params.FilterDescendantsInstances = { character, part }
+			local hit = workspace:Raycast(root.Position, Vector3.new(0, -12, 0), Zone.params)
+			local y = hit and hit.Position.Y + 0.12 or root.Position.Y - 2.9
+			part.CFrame = CFrame.new(root.Position.X, y, root.Position.Z) * CFrame.Angles(0, 0, math.pi / 2)
+			if part.Parent ~= workspace.CurrentCamera then
+				part.Parent = workspace.CurrentCamera
+			end
+		end
+	end
+end
+
+---Take the zones away.
+function Zone.destroy()
+	for name, part in pairs(Zone.parts) do
+		part:Destroy()
+		Zone.parts[name] = nil
+	end
 end
 
 -- Backgrounds.
@@ -1364,6 +1425,8 @@ function Gui.build()
 	local shove = Gui.card(combat, "Shove M1", 1)
 	Gui.toggle(shove, "Shove M1", "shoveM1", "keyShoveM1")
 	Gui.slider(shove, "Delay", "shoveDelay", 10, milliseconds)
+	Gui.slider(shove, "Zone range", "shoveRange", 1, studs)
+	Gui.toggle(shove, "Show zone", "shoveZone")
 
 	local side = Gui.card(combat, "Side Dash M1", 1)
 	Gui.toggle(side, "Side Dash M1", "sideM1", "keySideM1")
@@ -1554,6 +1617,7 @@ function Script444.detach()
 	end
 
 	Shove.reset()
+	Zone.destroy()
 	Config.save()
 	Config.closed = true
 	if Gui.gui then
@@ -1589,6 +1653,9 @@ local function initialize()
 
 	connect(runService.PreSimulation, step)
 	connect(runService.Heartbeat, step)
+	connect(runService.Heartbeat, function()
+		Script444.guard("zone", Zone.step)
+	end)
 	connect(localPlayer.CharacterRemoving, Shove.reset)
 	Enemies.start()
 
