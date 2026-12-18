@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.3.1"
+local VERSION = "0.4.2"
 local FOLDER = "444"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -56,6 +56,19 @@ local DASH_HOLD = 0.35
 local DASH_IDS = { "10480793962", "10480796021" }
 local DASH_MARKERS = { dodgevelocity = true, InDash = true, SideDash = true }
 local M1_MARKER = "M1ing"
+
+-- Move indicator: the moves shown, the marker the game puts in a character when it is used, and the setting that holds
+-- how long it takes to come back.
+local MOVES = {
+	{ marker = "Consecutive Punches", label = "Consec", key = "cdConsec" },
+	{ marker = "Shove", label = "Shove", key = "cdShove" },
+	{ marker = "Normal Punch", label = "Normal punch", key = "cdPunch" },
+	{ marker = "Uppercut", label = "Uppercut", key = "cdUppercut" },
+}
+local MOVE_BY_MARKER = {}
+for _, move in ipairs(MOVES) do
+	MOVE_BY_MARKER[move.marker] = move
+end
 
 -- The three backgrounds, greyscale, embedded so the script needs no download.
 local IMAGES = {
@@ -107,6 +120,18 @@ local DEFAULTS = {
 	dashPredict = false,
 	dashRange = 28,
 	dashDelay = 120,
+	hookDash = false,
+	keyHookDash = "None",
+	keyHookSelect = "V",
+	keyHookFire = "C",
+	hookDashRange = 35,
+	hookDashDelay = 110,
+	indicator = false,
+	moveIndicator = false,
+	cdConsec = 16,
+	cdShove = 5,
+	cdPunch = 7,
+	cdUppercut = 16,
 	timingLog = false,
 	background = 2,
 	whitelistFriends = false,
@@ -128,6 +153,12 @@ local RANGES = {
 	blockHold = { 100, 500 },
 	dashRange = { 10, 40 },
 	dashDelay = { 0, 300 },
+	hookDashRange = { 10, 60 },
+	hookDashDelay = { 0, 400 },
+	cdConsec = { 1, 30 },
+	cdShove = { 1, 30 },
+	cdPunch = { 1, 30 },
+	cdUppercut = { 1, 30 },
 	background = { 1, #IMAGES },
 }
 
@@ -406,6 +437,8 @@ local Shove = { list = {}, traces = {} }
 local Consec = { list = {} }
 local SideDash = { pending = {}, traces = {} }
 local AutoBlock = { token = 0, holding = false, releaseAt = 0 }
+local MoveIndicator = {}
+local HookDash = { target = nil, light = nil, nextAt = 0, run = 0, faceRoot = nil, faceUntil = 0, wasRotating = true }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -602,6 +635,10 @@ function Enemies.setup(model, record)
 
 	-- The marker comes after the animation, so it only catches a shove the animation did not announce.
 	table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
+		if MOVE_BY_MARKER[instance.Name] and not instance:IsA("Tool") then
+			Script444.guard("marker", MoveIndicator.seen, record, instance.Name)
+		end
+
 		if instance.Name == "Shove" then
 			Script444.guard("marker", Shove.onMarker, record, instance)
 		elseif instance.Name == "SideDash" then
@@ -1487,6 +1524,81 @@ function AutoBlock.reset()
 	end
 end
 
+-- Move indicator. When an enemy uses one of the moves in MOVES its marker appears, and from then on that move is shown
+-- coming back: the enemy's name, and for each move a line that runs out from the right and the seconds left. The
+-- fighter shown is the one that used a move last.
+
+---A move was used by an enemy.
+---@param record table
+---@param name string
+function MoveIndicator.seen(record, name)
+	if not Settings.moveIndicator then
+		return
+	end
+
+	local move = MOVE_BY_MARKER[name]
+	local now = os.clock()
+	record.moves = record.moves or {}
+
+	-- One use can add the marker more than once.
+	if not move or (record.moves[name] and now - record.moves[name] < 2) then
+		return
+	end
+
+	record.moves[name] = now
+	record.lastMoveAt = now
+end
+
+---Seconds left before an enemy has a move again.
+---@param record table
+---@param move table
+---@param now number
+---@return number
+local function moveLeft(record, move, now)
+	local started = record.moves and record.moves[move.marker]
+	return started and math.max(0, Settings[move.key] - (now - started)) or 0
+end
+
+---One frame: show the fighter that used a move last, with the moves still coming back.
+---@param now number
+function MoveIndicator.step(now)
+	local ui = MoveIndicator.ui
+	if not ui then
+		return
+	end
+
+	local best
+	if Settings.moveIndicator then
+		for _, record in pairs(Enemies.byModel) do
+			if record.alive and record.lastMoveAt and (not best or record.lastMoveAt > best.lastMoveAt) then
+				for _, move in ipairs(MOVES) do
+					if moveLeft(record, move, now) > 0 then
+						best = record
+						break
+					end
+				end
+			end
+		end
+	end
+
+	ui.list.Visible = best ~= nil
+	if not best then
+		return
+	end
+
+	local player = playersService:GetPlayerFromCharacter(best.model)
+	ui.title.Text = player and player.Name or best.model.Name
+	for index, move in ipairs(MOVES) do
+		local row = ui.rows[index]
+		local left = moveLeft(best, move, now)
+		row.frame.Visible = left > 0
+		if left > 0 then
+			row.time.Text = string.format("%.1fs", left)
+			row.bar.Size = UDim2.new(math.clamp(left / Settings[move.key], 0, 1), 0, 0, 2)
+		end
+	end
+end
+
 -- Side Dash M1, ported from Sil comp and kept in one piece so it can be taken out again: delete this section, the
 -- SideDash line beside Consec near the top, and its calls in Enemies.listen, Enemies.setup, step, the character
 -- removal and detach. A side dash is answered with an M1 the moment its animation is seen, from the close or the far
@@ -1956,6 +2068,245 @@ function Zone.destroy()
 	end
 end
 
+-- Hook Dash: a side dash and an M1 at a chosen enemy. Nothing moves the character; the game's own side dash does.
+-- Select an enemy (the key, or a tap), then press the dash key: we turn to face it, side dash around it, and M1 it.
+
+-- Seconds before another hook dash, how far from the enemy's centre the dash aims to end up, and how long we keep
+-- facing the enemy after the M1.
+local HOOK_COOLDOWN = 1
+local HOOK_FLANK = 2
+local HOOK_FACE_AFTER = 0.3
+local SIDE_DASH_LEFT = { Dash = Enum.KeyCode.A, Key = Enum.KeyCode.Q, Goal = "KeyPress" }
+local SIDE_DASH_RIGHT = { Dash = Enum.KeyCode.D, Key = Enum.KeyCode.Q, Goal = "KeyPress" }
+
+---Face an enemy for this long. The character stops turning by itself meanwhile.
+---@param root BasePart
+---@param seconds number
+---@param now number
+function HookDash.faceStart(root, seconds, now)
+	HookDash.faceRoot = root
+	HookDash.faceUntil = math.max(HookDash.faceUntil, now + seconds)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and not HookDash.facing then
+		HookDash.facing = true
+		HookDash.wasRotating = humanoid.AutoRotate
+		humanoid.AutoRotate = false
+	end
+end
+
+---Let the character turn by itself again.
+function HookDash.faceStop()
+	HookDash.faceRoot = nil
+	HookDash.faceUntil = 0
+	if HookDash.facing then
+		HookDash.facing = false
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 then
+			humanoid.AutoRotate = HookDash.wasRotating
+		end
+	end
+end
+
+---Turn toward the enemy this frame.
+---@param now number
+function HookDash.faceStep(now)
+	local target = HookDash.faceRoot
+	if not target then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if now >= HookDash.faceUntil or not root or not target.Parent then
+		HookDash.faceStop()
+		return
+	end
+
+	local position = target.Position
+	local aim = Vector3.new(position.X, root.Position.Y, position.Z)
+	if (aim - root.Position).Magnitude > 0.1 then
+		root.CFrame = CFrame.new(root.Position, aim)
+	end
+end
+
+---Forget the target and everything waiting on it.
+function HookDash.clear()
+	HookDash.run += 1
+	HookDash.target = nil
+	if HookDash.light then
+		HookDash.light:Destroy()
+		HookDash.light = nil
+	end
+end
+
+---Drop what is waiting without losing the target: a respawn or a detach.
+function HookDash.cancel()
+	HookDash.run += 1
+	HookDash.faceStop()
+end
+
+---Choose an enemy to dash at.
+---@param record table
+function HookDash.select(record)
+	HookDash.clear()
+	HookDash.target = record
+
+	local light = Instance.new("Highlight")
+	light.Name = "HookDashTarget"
+	light.FillColor = COLORS.accent
+	light.OutlineColor = COLORS.accent
+	light.FillTransparency = 0.8
+	light.OutlineTransparency = 0.3
+	light.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	light.Adornee = record.model
+	light.Parent = record.model
+	HookDash.light = light
+end
+
+---The enemy nearest a point in the world.
+---@param point Vector3
+---@return table?
+function HookDash.nearest(point)
+	local best, bestDistance = nil, math.huge
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent then
+			local distance = (record.root.Position - point).Magnitude
+			if distance < bestDistance then
+				best, bestDistance = record, distance
+			end
+		end
+	end
+
+	return best
+end
+
+---Select the enemy under the cursor, or let go of the one selected.
+function HookDash.toggle()
+	if HookDash.target then
+		HookDash.clear()
+		return
+	end
+
+	local ok, point = pcall(function()
+		return localPlayer:GetMouse().Hit.Position
+	end)
+
+	local record = ok and HookDash.nearest(point)
+	if record then
+		HookDash.select(record)
+	else
+		Gui.notify("No enemy near the cursor")
+	end
+end
+
+---A tap on the screen: the enemy under it is selected, or let go of when it already is.
+---@param position Vector2
+function HookDash.tap(position)
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local ray = camera:ScreenPointToRay(position.X, position.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { localPlayer.Character }
+
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+	local model = hit and hit.Instance:FindFirstAncestorOfClass("Model")
+	local record = model and Enemies.byModel[model]
+	if not record or not record.ready or not record.alive then
+		return
+	end
+
+	if HookDash.target == record then
+		HookDash.clear()
+	else
+		HookDash.select(record)
+	end
+end
+
+---Side dash around the selected enemy, then M1 it.
+function HookDash.perform()
+	if Script444.detached or not Settings.hookDash then
+		return
+	end
+
+	local record = HookDash.target
+	if not record then
+		Gui.notify("Select a target first")
+		return
+	end
+
+	local now = os.clock()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if now < HookDash.nextAt or not root or selfDown() then
+		return
+	end
+
+	if not record.alive or not record.root.Parent then
+		HookDash.clear()
+		return
+	end
+
+	local offset = record.root.Position - root.Position
+	if offset.Magnitude > Settings.hookDashRange then
+		Gui.notify("Target is out of range")
+		return
+	end
+
+	-- Facing the enemy, a dash to the left or right goes around it. It goes toward the nearer side of the enemy.
+	local flat = Vector3.new(offset.X, 0, offset.Z)
+	local forward = flat.Magnitude > 0.01 and flat.Unit or root.CFrame.LookVector
+	local right = forward:Cross(Vector3.yAxis)
+	local side = record.root.CFrame.RightVector * HOOK_FLANK
+	local first, second = record.root.Position + side, record.root.Position - side
+	local flank = (first - root.Position).Magnitude <= (second - root.Position).Magnitude and first or second
+	local dash = (flank - root.Position):Dot(right) >= 0 and SIDE_DASH_RIGHT or SIDE_DASH_LEFT
+
+	local delay = Settings.hookDashDelay / 1000
+	HookDash.faceStart(record.root, delay + HOOK_FACE_AFTER, now)
+	HookDash.faceStep(now)
+	if not send(dash) then
+		return
+	end
+
+	HookDash.nextAt = now + HOOK_COOLDOWN
+	HookDash.run += 1
+	local run = HookDash.run
+	task.delay(delay, function()
+		if run ~= HookDash.run or Script444.detached or not Settings.hookDash or not record.alive or not record.root.Parent then
+			return
+		end
+
+		-- The gap after an earlier M1 can still be open: try again for a moment.
+		local deadline = os.clock() + 0.2
+		repeat
+			HookDash.faceStart(record.root, HOOK_FACE_AFTER, os.clock())
+			HookDash.faceStep(os.clock())
+			if sendM1(M1_HOLD) then
+				return
+			end
+
+			runService.Heartbeat:Wait()
+		until run ~= HookDash.run or Script444.detached or os.clock() > deadline
+	end)
+end
+
+---One frame: a target that died, left or was ignored is let go of, and the facing is held.
+---@param now number
+function HookDash.step(now)
+	local record = HookDash.target
+	if record and (not record.alive or not record.model.Parent or Enemies.byModel[record.model] ~= record) then
+		HookDash.clear()
+	end
+
+	HookDash.faceStep(now)
+end
+
 -- Backgrounds.
 
 ---Write the embedded pictures next to the config and turn them into assets.
@@ -2069,6 +2420,10 @@ function Gui.set(key, value)
 	Settings[key] = value
 	for _, refresh in ipairs(Gui.refreshers[key] or {}) do
 		refresh()
+	end
+
+	if key == "hookDash" and not value then
+		HookDash.clear()
 	end
 
 	-- Who is ignored changed: listen to the right fighters.
@@ -2200,6 +2555,16 @@ local function keyPill(row, key)
 			end
 		end
 	end)
+end
+
+---A row with a title and a key box.
+---@param body Frame
+---@param title string
+---@param keyKey string
+function Gui.keyRow(body, title, keyKey)
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	label(row, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -84, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
+	keyPill(row, keyKey)
 end
 
 ---A checkbox row bound to a setting, with a key box when it has a key setting.
@@ -2656,6 +3021,23 @@ function Gui.build()
 	Gui.slider(block, "Dash M1 delay", "dashDelay", 10, milliseconds)
 
 	-- Timings: the log, with Copy and Clear.
+	local hook = Gui.card(combat, "Hook Dash", 1)
+	Gui.toggle(hook, "Hook Dash", "hookDash", "keyHookDash")
+	Gui.keyRow(hook, "Select key", "keyHookSelect")
+	Gui.keyRow(hook, "Dash key", "keyHookFire")
+	Gui.slider(hook, "Range", "hookDashRange", 1, studs)
+	Gui.slider(hook, "M1 delay", "hookDashDelay", 10, milliseconds)
+	Gui.buttons(hook, {
+		{ "Select / clear", function()
+			if Settings.hookDash then
+				Script444.guard("hook dash select", HookDash.toggle)
+			end
+		end },
+		{ "Dash now", function()
+			Script444.guard("hook dash", HookDash.perform)
+		end },
+	})
+
 	local timings = Gui.addTab("Timings")
 	local logBody = Gui.card(timings, "Log", 1)
 	Gui.toggle(logBody, "Log timings", "timingLog")
@@ -2827,6 +3209,118 @@ function Gui.build()
 	Gui.bindRefresh("whitelistFriends", paintRows)
 	Whitelist.redraw()
 
+	-- Misc: the indicator, a list of the features down the left of the screen, green while they are on.
+	local misc = Gui.addTab("Misc")
+	local indicator = Gui.card(misc, "Indicator", 1)
+	Gui.toggle(indicator, "Indicator", "indicator")
+
+	local INDICATED = {
+		{ "Shove M1", "shoveM1" },
+		{ "Consecutive Block", "consecBlock" },
+		{ "Side Dash M1", "sideM1" },
+		{ "Auto Block", "autoBlock" },
+		{ "Dash predict", "dashPredict" },
+	}
+	local INDICATOR_ON = Color3.fromRGB(0, 230, 100)
+	local INDICATOR_OFF = Color3.fromRGB(232, 232, 236)
+
+	local list = create("Frame", {
+		Position = UDim2.new(0, 10, 0.3, 0),
+		Size = UDim2.fromOffset(220, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Visible = Settings.indicator,
+	}, Gui.gui)
+	create("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+	local lines = {}
+	for index, entry in ipairs(INDICATED) do
+		lines[entry[2]] = label(list, {
+			Size = UDim2.new(1, 0, 0, 18),
+			Text = entry[1],
+			Font = Enum.Font.GothamBold,
+			TextSize = 15,
+			TextStrokeTransparency = 0.35,
+			TextStrokeColor3 = Color3.new(0, 0, 0),
+			LayoutOrder = index,
+		})
+	end
+
+	local function paintIndicator()
+		list.Visible = Settings.indicator
+		for key, line in pairs(lines) do
+			line.TextColor3 = Settings[key] and INDICATOR_ON or INDICATOR_OFF
+		end
+	end
+
+	Gui.bindRefresh("indicator", paintIndicator)
+	for key in pairs(lines) do
+		Gui.bindRefresh(key, paintIndicator)
+	end
+
+	paintIndicator()
+
+	-- Move indicator: the enemy, and the moves it has used with the time left, small at the top of the screen.
+	local moveCard = Gui.card(misc, "Move indicator", 2)
+	Gui.toggle(moveCard, "Move indicator", "moveIndicator")
+	local seconds = function(value)
+		return value .. "s"
+	end
+	for _, move in ipairs(MOVES) do
+		Gui.slider(moveCard, move.label .. " cooldown", move.key, 1, seconds)
+	end
+
+	local moveList = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.fromOffset(170, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Visible = false,
+	}, Gui.gui)
+	create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, moveList)
+
+	local moveTitle = label(moveList, {
+		Size = UDim2.new(1, 0, 0, 15),
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextColor3 = INDICATOR_OFF,
+		TextStrokeTransparency = 0.35,
+		LayoutOrder = 0,
+	})
+
+	local moveRows = {}
+	for index, move in ipairs(MOVES) do
+		local frame = create("Frame", { Size = UDim2.new(1, 0, 0, 19), BackgroundTransparency = 1, Visible = false, LayoutOrder = index }, moveList)
+		label(frame, {
+			Size = UDim2.new(1, -44, 0, 14),
+			Text = move.label,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			TextColor3 = INDICATOR_OFF,
+			TextStrokeTransparency = 0.4,
+		})
+		local timeLabel = label(frame, {
+			Position = UDim2.new(1, -44, 0, 0),
+			Size = UDim2.fromOffset(44, 14),
+			TextXAlignment = Enum.TextXAlignment.Right,
+			Font = Enum.Font.GothamBold,
+			TextSize = 10,
+			TextColor3 = INDICATOR_OFF,
+			TextStrokeTransparency = 0.4,
+		})
+		local bar = create("Frame", {
+			Position = UDim2.fromOffset(0, 15),
+			Size = UDim2.new(1, 0, 0, 2),
+			BackgroundColor3 = INDICATOR_ON,
+			BorderSizePixel = 0,
+		}, frame)
+		moveRows[index] = { frame = frame, time = timeLabel, bar = bar }
+	end
+
+	MoveIndicator.ui = { list = moveList, title = moveTitle, rows = moveRows }
+
 	-- Settings: the background and the menu key.
 	local settings = Gui.addTab("Settings")
 	local background = Gui.card(settings, "Background", 1)
@@ -2881,6 +3375,14 @@ end
 ---@param input InputObject
 ---@param processed boolean
 local function onInput(input, processed)
+	if input.UserInputType == Enum.UserInputType.Touch then
+		if not processed and Settings.hookDash then
+			Script444.guard("hook dash tap", HookDash.tap, input.Position)
+		end
+
+		return
+	end
+
 	if input.UserInputType ~= Enum.UserInputType.Keyboard then
 		return
 	end
@@ -2904,11 +3406,18 @@ local function onInput(input, processed)
 		{ "keyConsecBlock", "consecBlock", "Consecutive Block" },
 		{ "keySideM1", "sideM1", "Side Dash M1" },
 		{ "keyAutoBlock", "autoBlock", "Auto Block" },
+		{ "keyHookDash", "hookDash", "Hook Dash" },
 	}) do
 		if input.KeyCode == keyOf(Settings[spec[1]]) then
 			Gui.set(spec[2], not Settings[spec[2]])
 			Gui.notify(spec[3] .. (Settings[spec[2]] and " on" or " off"))
 		end
+	end
+
+	if Settings.hookDash and input.KeyCode == keyOf(Settings.keyHookSelect) then
+		Script444.guard("hook dash select", HookDash.toggle)
+	elseif Settings.hookDash and input.KeyCode == keyOf(Settings.keyHookFire) then
+		Script444.guard("hook dash", HookDash.perform)
 	end
 end
 
@@ -2934,6 +3443,8 @@ function Script444.detach()
 	Consec.reset()
 	SideDash.reset()
 	AutoBlock.reset()
+	HookDash.clear()
+	HookDash.cancel()
 	Zone.destroy()
 	Config.save()
 	Config.closed = true
@@ -2975,12 +3486,15 @@ local function initialize()
 	connect(runService.Heartbeat, step)
 	connect(runService.Heartbeat, function()
 		Script444.guard("zone", Zone.step)
+		Script444.guard("moves", MoveIndicator.step, os.clock())
+		Script444.guard("hook dash target", HookDash.step, os.clock())
 	end)
 	connect(localPlayer.CharacterRemoving, function()
 		Shove.reset()
 		Consec.reset()
 		SideDash.reset()
 		AutoBlock.reset()
+		HookDash.cancel()
 	end)
 	Enemies.start()
 	Whitelist.start()
